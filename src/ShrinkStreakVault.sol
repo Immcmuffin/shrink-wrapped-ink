@@ -88,7 +88,9 @@ contract ShrinkStreakVault {
     uint256 public carry;
     uint256 public totalFunded;
     uint256 public totalClaimed;
-    /// @notice Sum of every pack's accrued + credit balances not yet paid (exact once epochs are closed).
+    /// @notice Cumulative rewards settled into pack `accrued` balances. Never decremented on payout; unpaid
+    ///         remainder is `totalAllocated - totalClaimed` only after every pack has been settled. Unsettled
+    ///         closed-epoch rewards are not included. Solvency is `address(this).balance` covering live claims.
     uint256 public totalAllocated;
 
     uint256 private _lock = 1;
@@ -348,8 +350,7 @@ contract ShrinkStreakVault {
         Pack storage p = packs[tokenId];
         uint256 e = p.nextEpoch;
         uint256 limit = closedEpochs;
-        uint256 steps;
-        while (e < limit && steps < MAX_STEPS) {
+        while (e < limit) {
             if (p.ripped && _epochEnd(e) > p.rippedAt) break;
             uint256 end = _epochEnd(e);
             if (end > p.sealedAt) {
@@ -357,7 +358,6 @@ contract ShrinkStreakVault {
                 if (rpw != 0) add += (rpw * _packWeight(p, end)) / P;
             }
             e++;
-            steps++;
         }
     }
 
@@ -428,6 +428,11 @@ contract ShrinkStreakVault {
         for (uint256 i; i < tokenIds.length; ++i) {
             Pack storage p = packs[tokenIds[i]];
             if (!p.registered || p.profileLocked) continue;
+            // Blind packs had profile 0 (zero weight) for every epoch before close, so those epochs'
+            // divisors never included them. Settle / skip that history BEFORE writing a non-zero profile,
+            // otherwise the next claim would pay unbacked retroactive rewards and drain the vault.
+            _settle(tokenIds[i]);
+            p.nextEpoch = uint64(closedEpochs);
             if (!p.ripped) _removeFromTotals(p);
             p.profileBps = _profile(tokenIds[i]);
             p.profileLocked = true;
@@ -455,13 +460,27 @@ contract ShrinkStreakVault {
         Pack storage p = packs[tokenId];
         if (!p.registered) return;
         _closeAll();
-        _settle(tokenId);
+        // Settle every closed epoch earned while `from` held the pack.
+        while (p.nextEpoch < closedEpochs) {
+            uint64 before = p.nextEpoch;
+            _settle(tokenId);
+            if (p.nextEpoch == before) break;
+        }
         uint256 amt = p.accrued;
         if (amt > 0) {
             p.accrued = 0;
             credit[from] += amt;
         }
         emit PackTransferSettled(tokenId, from, amt);
+    }
+
+    /// @notice Permissionless: advance a pack's settlement by up to MAX_STEPS closed epochs.
+    function settle(uint256 tokenId) external returns (uint64 nextEpoch) {
+        Pack storage p = packs[tokenId];
+        if (!p.registered) revert UnknownPack();
+        _close();
+        _settle(tokenId);
+        return p.nextEpoch;
     }
 
     // ---------------------------------------------------------------- claims
@@ -480,7 +499,11 @@ contract ShrinkStreakVault {
         if (!p.registered) revert UnknownPack();
         _settle(tokenId);
         amount = p.accrued;
-        if (amount == 0) revert NothingToClaim();
+        if (amount == 0) {
+            // Persist progress through leading zero-reward epochs so later rewards stay reachable.
+            if (p.nextEpoch < closedEpochs) return 0;
+            revert NothingToClaim();
+        }
         p.accrued = 0;
         totalClaimed += amount;
         _send(msg.sender, amount);

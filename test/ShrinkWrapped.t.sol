@@ -583,8 +583,9 @@ contract ShrinkWrappedTest is Test {
         vault.addBlindSlot(poolId, _one(address(tok), 1e18));
         vm.prank(alice);
         vault.buyBlindPack(poolId);
-        // surplus slot allowed (fix #2)
+        // surplus slot must be stocked before any pack is sold
         vm.prank(carol);
+        vm.expectRevert(ShrinkPackVault.SalesStarted.selector);
         vault.addBlindSlot(poolId, _one(address(tok), 1e18));
         vm.prank(carol);
         vault.closeBlindPool(poolId);

@@ -69,7 +69,7 @@ Agent/API form (dry run first):
 | `test/ShrinkWrapped.t.sol` | Unit + fuzz tests |
 | `test/ShrinkInkFork.t.sol` | Ink fork tests |
 
-Test status: `forge test` → 90 passed, 0 failed.
+Test status: `forge test` → 105 passed, 0 failed.
 
 ## Steps to go live (each needs Chris's approval)
 1. Launch **Shrink Wrapped / SHRINK** on Hookit Factory v3 with the settings above (UI at hookit.fun/launch, or the API with `dryRun: true` first). Record the token address.
