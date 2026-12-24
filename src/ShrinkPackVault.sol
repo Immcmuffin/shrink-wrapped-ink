@@ -156,6 +156,14 @@ contract ShrinkPackVault {
 
     uint256 private _lock = 1;
 
+    // direct-push ERC-721 staging (ERC721-C / Transfer-Validator collections such as Hardwired QUOTRONS)
+    /// @notice token => tokenId => holder who pushed the NFT directly into this vault and has not yet sealed or
+    ///         withdrawn it. A staged NFT can only be sealed by, or returned to, that holder.
+    mapping(address token => mapping(uint256 tokenId => address depositor)) public stagedERC721Owner;
+    /// @dev True only while _deposit is pulling an ERC-721 with its own safeTransferFrom, so the resulting
+    ///      onERC721Received callback is not mistaken for an external direct push.
+    bool private _expectingPull;
+
     // ------------------------------------------------------------ events / errors
 
     event PackSealed(uint256 indexed tokenId, address indexed sealer, uint8 tier, uint8 mode, uint256 shrinkBurned, bytes32 contentHash);
@@ -174,6 +182,8 @@ contract ShrinkPackVault {
     event EntropyRolled(uint256 indexed poolId, uint64 newEntropyBlock);
     event BlindSlotBound(uint256 indexed poolId, uint256 indexed tokenId, uint256 packIndex, uint256 slot);
     event SurplusSlotRecovered(uint256 indexed poolId, uint256 indexed slot, address indexed creator);
+    event ERC721Staged(address indexed depositor, address indexed token, uint256 indexed tokenId);
+    event ERC721Unstaged(address indexed depositor, address indexed token, uint256 indexed tokenId);
 
     error Reentrant();
     error NotOwner();
@@ -212,6 +222,10 @@ contract ShrinkPackVault {
     error AlreadyRecovered();
     error NotSurplusSlot();
     error BadIndex();
+    error DirectPushOnly();
+    error AlreadyStaged();
+    error NotStagedOwner();
+    error StagedAssetMissing();
 
     modifier nonReentrant() {
         if (_lock != 1) revert Reentrant();
@@ -591,6 +605,20 @@ contract ShrinkPackVault {
         emit SurplusSlotRecovered(poolId, s, to);
     }
 
+    // ------------------------------------------------------------ direct-push ERC-721 staging
+
+    /// @notice Return a directly pushed (staged) ERC-721 to the holder who pushed it, if they decide not to seal it.
+    /// @dev Only the recorded depositor can withdraw. Uses the same safeTransferFrom release as _release; because
+    ///      caller == from == address(this), ERC721-C Transfer Validator level 3 treats it as an owner transfer.
+    function withdrawStagedERC721(address token, uint256 tokenId) external nonReentrant {
+        if (stagedERC721Owner[token][tokenId] != msg.sender) revert NotStagedOwner();
+        delete stagedERC721Owner[token][tokenId]; // CEI
+        emit ERC721Unstaged(msg.sender, token, tokenId);
+        _call(token, abi.encodeWithSelector(0x42842e0e, address(this), msg.sender, tokenId)); // safeTransferFrom
+        (bool ok, bytes memory ret) = token.staticcall(abi.encodeWithSelector(0x6352211e, tokenId));
+        if (!ok || ret.length < 32 || abi.decode(ret, (address)) != msg.sender) revert TransferFailed();
+    }
+
     // ------------------------------------------------------------ ripping
 
     /// @notice Rip the seal (one-call happy path). Only the current pack owner. Sends all contents to the owner and
@@ -738,10 +766,23 @@ contract ShrinkPackVault {
             uint256 received;
             if (it.kind == AssetKind.ERC721) {
                 if (it.amount != 1) revert BadItem();
-                _call(it.token, abi.encodeWithSelector(0x42842e0e, msg.sender, address(this), it.id)); // safeTransferFrom
-                // fix #13: verify the NFT actually arrived
-                (bool ok, bytes memory ret) = it.token.staticcall(abi.encodeWithSelector(0x6352211e, it.id));
-                if (!ok || ret.length < 32 || abi.decode(ret, (address)) != address(this)) revert BadItem();
+                if (stagedERC721Owner[it.token][it.id] == msg.sender) {
+                    // Direct-push path: the holder already pushed this NFT in (ERC721-C friendly). Consume the
+                    // staging record so it can never be sealed twice or withdrawn afterwards.
+                    delete stagedERC721Owner[it.token][it.id];
+                    (bool okS, bytes memory retS) = it.token.staticcall(abi.encodeWithSelector(0x6352211e, it.id));
+                    if (!okS || retS.length < 32 || abi.decode(retS, (address)) != address(this)) {
+                        revert StagedAssetMissing();
+                    }
+                    emit ERC721Unstaged(msg.sender, it.token, it.id);
+                } else {
+                    _expectingPull = true;
+                    _call(it.token, abi.encodeWithSelector(0x42842e0e, msg.sender, address(this), it.id)); // safeTransferFrom
+                    _expectingPull = false;
+                    // fix #13: verify the NFT actually arrived
+                    (bool ok, bytes memory ret) = it.token.staticcall(abi.encodeWithSelector(0x6352211e, it.id));
+                    if (!ok || ret.length < 32 || abi.decode(ret, (address)) != address(this)) revert BadItem();
+                }
                 received = 1;
             } else if (it.kind == AssetKind.ERC1155) {
                 if (it.amount == 0) revert BadItem();
@@ -847,8 +888,19 @@ contract ShrinkPackVault {
 
     // ------------------------------------------------------------ receiver hooks
 
-    function onERC721Received(address, address, uint256, bytes calldata) external view returns (bytes4) {
+    /// @notice ERC-721 receiver. Accepts the vault's own pulls (_deposit) and direct holder pushes, which are staged.
+    /// @dev Direct push: the holder calls token.safeTransferFrom(holder, vault, id), so operator == from == holder and
+    ///      ERC721-C Transfer Validator level 3 allows it without allowlisting this vault. Third-party operator pushes
+    ///      and mints straight to the vault are rejected. Staged NFTs are claimed by the depositor via sealPack /
+    ///      addBlindSlot, or returned with withdrawStagedERC721. A plain transferFrom (no receiver callback) is NOT
+    ///      staged and cannot be recovered, so holders must use safeTransferFrom.
+    function onERC721Received(address operator, address from, uint256 tokenId, bytes calldata) external returns (bytes4) {
         if (msg.sender == address(nft)) revert BadItem();
+        if (_expectingPull) return 0x150b7a02;
+        if (from == address(0) || operator != from) revert DirectPushOnly();
+        if (stagedERC721Owner[msg.sender][tokenId] != address(0)) revert AlreadyStaged();
+        stagedERC721Owner[msg.sender][tokenId] = from;
+        emit ERC721Staged(from, msg.sender, tokenId);
         return 0x150b7a02;
     }
 
