@@ -27,6 +27,7 @@ contract ShrinkSealNFT {
     event Approval(address indexed owner, address indexed approved, uint256 indexed tokenId);
     event ApprovalForAll(address indexed owner, address indexed operator, bool approved);
     event MetadataUpdate(uint256 _tokenId);
+    event TornWrapper(uint256 indexed tokenId);
 
     error NotVault();
     error NotAuthorized();
@@ -34,6 +35,7 @@ contract ShrinkSealNFT {
     error WrongFrom();
     error ZeroAddress();
     error UnsafeRecipient();
+    error ProtocolRecipient();
 
     modifier onlyVault() {
         if (msg.sender != vault) revert NotVault();
@@ -109,8 +111,28 @@ contract ShrinkSealNFT {
     }
 
     /// @notice Emitted by the vault after a rip so marketplaces refresh the souvenir metadata.
+    /// @dev Fix #19: clears the token approval so a standing marketplace approval cannot move the freshly ripped
+    ///      souvenir, and emits TornWrapper so indexers and buyers can tell ripped packs apart.
     function notifyRipped(uint256 tokenId) external onlyVault {
+        if (_tokenApprovals[tokenId] != address(0)) {
+            delete _tokenApprovals[tokenId];
+            emit Approval(_ownerOf[tokenId], address(0), tokenId);
+        }
+        emit TornWrapper(tokenId);
         emit MetadataUpdate(tokenId);
+    }
+
+    /// @notice True once the pack has been ripped (it is then a Torn-Wrapper souvenir).
+    function isTornWrapper(uint256 tokenId) external view returns (bool ripped) {
+        ownerOf(tokenId);
+        (,,,,,, ripped,,,) = ShrinkPackVault(vault).seals(tokenId);
+    }
+
+    /// @notice "FACTORY_SEALED" or "TORN_WRAPPER_SOUVENIR" for marketplaces and buyers.
+    function rippedStatus(uint256 tokenId) external view returns (string memory) {
+        ownerOf(tokenId);
+        (,,,,,, bool ripped,,,) = ShrinkPackVault(vault).seals(tokenId);
+        return ripped ? "TORN_WRAPPER_SOUVENIR" : "FACTORY_SEALED";
     }
 
     // ---------------------------------------------------------------- internals
@@ -119,6 +141,12 @@ contract ShrinkSealNFT {
         address owner = ownerOf(tokenId);
         if (owner != from) revert WrongFrom();
         if (to == address(0)) revert ZeroAddress();
+        // Fix #16: a pack sent to a protocol contract could never be ripped (no contract can call ripSeal).
+        if (to == vault || to == address(this)) revert ProtocolRecipient();
+        {
+            address streak = ShrinkPackVault(vault).streakVault();
+            if (streak != address(0) && to == streak) revert ProtocolRecipient();
+        }
         if (spender != owner && _tokenApprovals[tokenId] != spender && !_operatorApprovals[owner][spender]) {
             revert NotAuthorized();
         }

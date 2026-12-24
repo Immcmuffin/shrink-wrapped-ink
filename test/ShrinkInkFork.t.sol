@@ -5,7 +5,12 @@ import {Test} from "forge-std/Test.sol";
 import {ShrinkPackVault} from "../src/ShrinkPackVault.sol";
 import {ShrinkSealNFT} from "../src/ShrinkSealNFT.sol";
 import {ShrinkStreakVault} from "../src/ShrinkStreakVault.sol";
+import {ShrinkFeeRouter} from "../src/ShrinkFeeRouter.sol";
 import {MockERC20} from "./mocks/Mocks.sol";
+
+interface IQuotronsConverter {
+    function unassignedWeth() external view returns (uint256);
+}
 
 interface IERC20View {
     function symbol() external view returns (string memory);
@@ -39,7 +44,7 @@ contract ShrinkInkForkTest is Test {
         shrink = new MockERC20();
         vault = new ShrinkPackVault(address(shrink));
         nft = vault.nft();
-        streak = new ShrinkStreakVault(address(vault));
+        streak = new ShrinkStreakVault(address(vault), address(this), false, new address[](0));
         vault.bindStreakVault(address(streak));
     }
 
@@ -98,5 +103,26 @@ contract ShrinkInkForkTest is Test {
         vault.sealPack(ShrinkPackVault.SealTier.CollectorSlab, ShrinkPackVault.PackMode.OpenContents, items, 0);
         vm.stopPrank();
         assertEq(shrink.balanceOf(DEAD), 75_000e18);
+    }
+
+    function test_Fork_FeeRouterSplits75_25ToQuotronsConverter() public onlyFork {
+        address payable converter = payable(0x5Fb504eE305e3d124FA8d7FC5DbfA670F34fe66B);
+        assertGt(converter.code.length, 0, "QUOTRONS Rewards Converter has code on Ink");
+
+        ShrinkFeeRouter router = new ShrinkFeeRouter(payable(address(streak)), converter, 7500);
+        uint256 beforeUnassigned = IQuotronsConverter(converter).unassignedWeth();
+
+        vm.deal(address(this), 4 ether);
+        (bool sent,) = address(router).call{value: 4 ether}("");
+        assertTrue(sent, "router accepts plain ETH");
+
+        (uint256 toStreak, uint256 toQuotrons) = router.distribute();
+        assertEq(toStreak, 3 ether, "75% to ShrinkStreakVault");
+        assertEq(toQuotrons, 1 ether, "25% to QUOTRONS Rewards Converter");
+        assertEq(streak.totalFunded(), 3 ether, "streak vault funded");
+        assertEq(address(router).balance, 0, "router drained");
+
+        uint256 afterUnassigned = IQuotronsConverter(converter).unassignedWeth();
+        assertEq(afterUnassigned - beforeUnassigned, 1 ether, "converter unassignedWeth increased 1:1");
     }
 }

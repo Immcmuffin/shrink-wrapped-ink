@@ -32,7 +32,7 @@ contract ShrinkWrappedTest is Test {
         n1155 = new MockERC1155();
         vault = new ShrinkPackVault(address(shrink));
         nft = vault.nft();
-        streak = new ShrinkStreakVault(address(vault));
+        streak = new ShrinkStreakVault(address(vault), address(this), false, new address[](0));
         vault.bindStreakVault(address(streak));
 
         address[3] memory users = [alice, bob, carol];
@@ -300,7 +300,7 @@ contract ShrinkWrappedTest is Test {
 
     function test_BindStreakOnceAndOnlyBinder() public {
         ShrinkPackVault v2 = new ShrinkPackVault(address(shrink));
-        ShrinkStreakVault s2 = new ShrinkStreakVault(address(v2));
+        ShrinkStreakVault s2 = new ShrinkStreakVault(address(v2), address(this), false, new address[](0));
         vm.prank(alice);
         vm.expectRevert(ShrinkPackVault.NotBinder.selector);
         v2.bindStreakVault(address(s2));
@@ -527,11 +527,13 @@ contract ShrinkWrappedTest is Test {
         vm.prank(carol);
         poolId = vault.createBlindPool(ShrinkPackVault.SealTier.BlindBooster, keccak256(abi.encode(secret, carol)), 7 days);
         for (uint256 i; i < 3; i++) {
+            vm.prank(carol);
+            vault.addBlindSlot(poolId, _one(address(tok), (i + 1) * 10e18));
+        }
+        for (uint256 i; i < 3; i++) {
             address buyer = i == 2 ? carol : (i == 0 ? alice : bob);
             vm.prank(buyer);
             ids[i] = vault.buyBlindPack(poolId);
-            vm.prank(carol);
-            vault.addBlindSlot(poolId, _one(address(tok), (i + 1) * 10e18));
         }
     }
 
@@ -553,6 +555,7 @@ contract ShrinkWrappedTest is Test {
         vm.prank(bob);
         vm.expectRevert(ShrinkPackVault.NotPoolCreator.selector);
         vault.revealBlindPool(poolId, secret);
+        vm.roll(block.number + 6);
         vm.prank(carol);
         vault.revealBlindPool(poolId, secret);
 
@@ -576,11 +579,17 @@ contract ShrinkWrappedTest is Test {
     function test_BlindPool_CloseRequiresSlotsMatchPacks() public {
         vm.prank(carol);
         uint256 poolId = vault.createBlindPool(ShrinkPackVault.SealTier.Standard, keccak256("c"), 2 days);
+        vm.prank(carol);
+        vault.addBlindSlot(poolId, _one(address(tok), 1e18));
         vm.prank(alice);
         vault.buyBlindPack(poolId);
+        // surplus slot allowed (fix #2)
         vm.prank(carol);
-        vm.expectRevert(ShrinkPackVault.BadPool.selector);
+        vault.addBlindSlot(poolId, _one(address(tok), 1e18));
+        vm.prank(carol);
         vault.closeBlindPool(poolId);
+        (,,,,,,,,, bool closed,) = vault.pools(poolId);
+        assertTrue(closed);
     }
 
     function test_BlindPool_FallbackAfterDeadline() public {
@@ -590,9 +599,11 @@ contract ShrinkWrappedTest is Test {
         vault.closeBlindPool(poolId);
         vm.expectRevert(ShrinkPackVault.RevealNotExpired.selector);
         vault.finalizeBlindPoolFallback(poolId);
-        vm.warp(vm.getBlockTimestamp() + 8 days);
+        vm.warp(vm.getBlockTimestamp() + 9 days);
         vm.roll(block.number + 1000);
-        vault.finalizeBlindPoolFallback(poolId);
+        vault.finalizeBlindPoolFallback(poolId); // arm
+        vm.roll(block.number + 256);
+        vault.finalizeBlindPoolFallback(poolId); // finalize
         (,,,,,,,,,, bool revealed) = vault.pools(poolId);
         assertTrue(revealed);
         vm.prank(carol);
