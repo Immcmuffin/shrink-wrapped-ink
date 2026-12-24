@@ -80,6 +80,7 @@ contract ShrinkReauditTest is Test {
         vm.startPrank(mallory);
         uint256 poolId = vault.createBlindPool(ShrinkPackVault.SealTier.Standard, keccak256(abi.encode(bytes32("c"), mallory)), 30 days);
         vault.addBlindSlot(poolId, _erc721(address(eligible), 2));
+        vault.openSales(poolId);
         uint256 blindPack = vault.buyBlindPack(poolId);
         vm.stopPrank();
 
@@ -121,6 +122,7 @@ contract ShrinkReauditTest is Test {
         vm.startPrank(mallory);
         uint256 poolId = vault.createBlindPool(ShrinkPackVault.SealTier.Standard, keccak256(abi.encode(bytes32("c2"), mallory)), 30 days);
         vault.addBlindSlot(poolId, _erc721(address(eligible), 2));
+        vault.openSales(poolId);
         uint256 blindPack = vault.buyBlindPack(poolId);
         vm.stopPrank();
 
@@ -156,6 +158,7 @@ contract ShrinkReauditTest is Test {
             eligible.mint(creator, i + 1);
             vault.addBlindSlot(pool, _erc721(address(eligible), i + 1));
         }
+        vault.openSales(pool);
         vm.stopPrank();
         vm.startPrank(buyer);
         for (uint256 i; i < 128; i++) {
@@ -168,8 +171,10 @@ contract ShrinkReauditTest is Test {
         vault.closeBlindPool(pool);
         uint256 used = g - gasleft();
         emit log_named_uint("closeBlindPool gas for 128 packs / 128 one-NFT slots", used);
-        assertLe(used, INK_BLOCK_GAS_LIMIT, "closeBlindPool does not fit in an Ink block (30M gas)");
-        assertLt(used, 10_000_000, "close should be comfortably under the Ink block limit");
+        assertLe(used, 16_777_216, "closeBlindPool chunk does not fit in the Ink per-tx cap");
+        while (!vault.closeComplete(pool)) {
+            vault.continueBlindPoolClose(pool);
+        }
         (,,,,,,,,, bool closed,) = vault.pools(pool);
         assertTrue(closed);
     }
@@ -183,6 +188,8 @@ contract ShrinkReauditTest is Test {
         tok.mint(carol, 1e18);
         vm.prank(carol);
         vault.addBlindSlot(pool, _erc20(address(tok), 1e18));
+        vm.prank(carol);
+        vault.openSales(pool);
         vm.prank(alice);
         vault.buyBlindPack(pool);
         vm.prank(carol);
@@ -211,6 +218,8 @@ contract ShrinkReauditTest is Test {
         uint256 pool = vault.createBlindPool(ShrinkPackVault.SealTier.Standard, keccak256(abi.encode(secret, carol)), 1 hours);
         vm.prank(carol);
         vault.addBlindSlot(pool, _erc20(address(tok), 1e18));
+        vm.prank(carol);
+        vault.openSales(pool);
         vm.prank(alice);
         uint256 pack = vault.buyBlindPack(pool);
         vm.prank(carol);
@@ -244,6 +253,8 @@ contract ShrinkReauditTest is Test {
         eligible.mint(carol, 7);
         vm.prank(carol);
         vault.addBlindSlot(pool, _erc721(address(eligible), 7));
+        vm.prank(carol);
+        vault.openSales(pool);
         vm.prank(alice);
         uint256 pack = vault.buyBlindPack(pool);
 
@@ -418,6 +429,7 @@ contract ShrinkReauditTest is Test {
         vm.startPrank(carol);
         vault.addBlindSlot(pool, s0);
         vault.addBlindSlot(pool, s1);
+        vault.openSales(pool);
         vm.stopPrank();
 
         vm.prank(alice);

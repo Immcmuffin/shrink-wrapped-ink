@@ -130,6 +130,106 @@ contract MockHardwiredQUOTRON {
     }
 }
 
+/// @dev ERC-721 that authorises by caller and does not check `from` against the owner.
+contract LooseFromERC721 {
+    mapping(uint256 => address) public ownerOf;
+    mapping(address => mapping(address => bool)) public isApprovedForAll;
+
+    function mint(address to, uint256 id) external {
+        ownerOf[id] = to;
+    }
+
+    function setApprovalForAll(address op, bool ok) external {
+        isApprovedForAll[msg.sender][op] = ok;
+    }
+
+    function supportsInterface(bytes4 i) external pure returns (bool) {
+        return i == 0x01ffc9a7 || i == 0x80ac58cd;
+    }
+
+    function safeTransferFrom(address from, address to, uint256 id) external {
+        require(msg.sender == ownerOf[id] || isApprovedForAll[ownerOf[id]][msg.sender], "auth");
+        ownerOf[id] = to;
+        if (to.code.length > 0) {
+            (bool ok, bytes memory ret) = to.call(abi.encodeWithSelector(0x150b7a02, msg.sender, from, id, bytes("")));
+            require(ok && ret.length >= 32 && abi.decode(ret, (bytes4)) == 0x150b7a02, "receiver");
+        }
+    }
+}
+
+/// @dev Hardwired QUOTRON stand-in whose hardwiredOwnerOf can be switched to burn all forwarded gas.
+contract BurningHardwiredQUOTRON {
+    mapping(uint256 => address) public ownerOf;
+    mapping(address => mapping(address => bool)) public isApprovedForAll;
+    bool public burn;
+
+    function mint(address to, uint256 id) external {
+        ownerOf[id] = to;
+    }
+
+    function setBurn(bool v) external {
+        burn = v;
+    }
+
+    function hardwiredOwnerOf(uint256 id) external view returns (address) {
+        if (burn) {
+            while (true) {}
+        }
+        return ownerOf[id];
+    }
+
+    function setApprovalForAll(address op, bool ok) external {
+        isApprovedForAll[msg.sender][op] = ok;
+    }
+
+    function supportsInterface(bytes4 i) external pure returns (bool) {
+        return i == 0x01ffc9a7 || i == 0x80ac58cd;
+    }
+
+    function safeTransferFrom(address from, address to, uint256 id) external {
+        require(ownerOf[id] == from, "owner");
+        require(msg.sender == from || isApprovedForAll[from][msg.sender], "auth");
+        ownerOf[id] = to;
+        if (to.code.length > 0) {
+            (bool ok, bytes memory ret) = to.call(abi.encodeWithSelector(0x150b7a02, msg.sender, from, id, bytes("")));
+            require(ok && ret.length >= 32 && abi.decode(ret, (bytes4)) == 0x150b7a02, "receiver");
+        }
+    }
+}
+
+/// @dev Contract curator that can call the vault and approve pulls, but cannot receive ERC-721s.
+contract NonReceiverCurator {
+    ShrinkPackVault public vault;
+
+    constructor(ShrinkPackVault v) {
+        vault = v;
+    }
+
+    function open(bytes32 commitment) external returns (uint256) {
+        return vault.createBlindPool(ShrinkPackVault.SealTier.Standard, commitment, 1 days);
+    }
+
+    function add(uint256 poolId, ShrinkPackVault.Item[] calldata items) external {
+        vault.addBlindSlot(poolId, items);
+    }
+
+    function openSales(uint256 poolId) external {
+        vault.openSales(poolId);
+    }
+
+    function close(uint256 poolId) external {
+        vault.closeBlindPool(poolId);
+    }
+
+    function reveal(uint256 poolId, bytes32 secret) external {
+        vault.revealBlindPool(poolId, secret);
+    }
+
+    function recoverFull(uint256 poolId, uint256 position, uint256 index, address to) external {
+        vault.recoverSurplusItemFullGas(poolId, position, index, to);
+    }
+}
+
 /// @dev ERC-20 whose transfer() burns ~560k gas via fresh storage writes (stand-in for a heavy ERC-404 move).
 contract HeavyTransferERC20 {
     mapping(address => uint256) public balanceOf;

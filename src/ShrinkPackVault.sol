@@ -92,7 +92,19 @@ contract ShrinkPackVault {
         bytes32 pinnedEntropy;
         uint16 poolProfileBps; // cached at close so streakProfileBps is O(1) per pack
         bool profileCached;
-        bytes32 fallbackMix; // hash-chain of skipped fallback entropy windows
+        bytes32 fallbackMix; // skipped fallback windows fold in the expired block NUMBER (hash is gone)
+    }
+
+    /// @dev Sales / batched-close / fallback-pin state. Kept off PoolExt so the pools-era getter stays small.
+    struct PoolClose {
+        bool salesOpen;
+        bool closeComplete;
+        uint32 profileCursor;
+        uint32 closeCursor;
+        bool walkAllEligible;
+        bool walkAllBoost;
+        bool fallbackEntropyPinned;
+        bytes32 pinnedFallbackEntropy;
     }
 
 
@@ -113,10 +125,20 @@ contract ShrinkPackVault {
     uint64 public constant ENTROPY_DELAY = 5;
     /// @notice Extra time the curator gets to reveal after the pool closes (separate from the sales deadline).
     uint64 public constant REVEAL_GRACE = 1 days;
-    /// @notice Max packs (== max slots used) per blind pool; keeps assignment gas bounded (fix #14).
+    /// @notice Max packs (== max slots used) per blind pool.
     uint32 public constant MAX_POOL_PACKS = 1024;
     /// @notice Max slots per blind pool including surplus.
     uint32 public constant MAX_POOL_SLOTS = 2048;
+    /// @notice Slots inspected per close-progress call while caching the pool streak profile.
+    ///         Sized so a worst-case Collector Slab slot (12 Hardwired QUOTRON probes) stays under the
+    ///         Ink EIP-7825 per-transaction cap of 16,777,216 gas with cold storage.
+    uint256 public constant MAX_PROFILE_SLOTS = 4;
+    /// @notice Packs registered with the streak vault per close-progress call.
+    uint256 public constant MAX_CLOSE_PACKS = 64;
+    /// @notice Fisher-Yates positions advanced per `advanceShuffle` / rip / surplus recovery.
+    uint256 public constant MAX_SHUFFLE_STEPS = 200;
+    /// @notice Gas cap on `hardwiredOwnerOf` so a proxy change cannot burn the caller.
+    uint256 public constant HARDWIRED_PROBE_GAS = 100_000;
     /// @notice Gas forwarded to each item transfer in the partial-rip / retry paths, so a gas-burning token
     ///         cannot block the other items.
     uint256 public constant RELEASE_GAS_LIMIT = 400_000;
@@ -143,6 +165,7 @@ contract ShrinkPackVault {
     uint256 public nextPoolId = 1;
     mapping(uint256 => BlindPool) public pools;
     mapping(uint256 => PoolExt) public poolExt;
+    mapping(uint256 => PoolClose) public poolClose;
     mapping(uint256 => Item[][]) private _poolSlots;
     mapping(uint256 => uint256[]) private _poolPacks;
     mapping(uint256 => uint256) public packPool; // tokenId => poolId (TrueBlind only)
@@ -181,10 +204,14 @@ contract ShrinkPackVault {
     event BlindPoolCreated(uint256 indexed poolId, address indexed creator, uint8 tier, bytes32 commitment, uint64 revealDeadline);
     event BlindPackBought(uint256 indexed poolId, uint256 indexed tokenId, address indexed buyer);
     event BlindSlotAdded(uint256 indexed poolId, uint256 indexed slot, uint256 itemCount);
+    event BlindSalesOpened(uint256 indexed poolId, uint256 slotCount);
     event BlindPoolClosed(uint256 indexed poolId, uint256 packs, uint256 entropyBlock, uint64 revealDeadline2);
+    event BlindPoolCloseProgress(uint256 indexed poolId, uint256 profileCursor, uint256 closeCursor, bool closeComplete);
     event BlindPoolRevealed(uint256 indexed poolId, bytes32 seed, bool fallbackUsed);
     event FallbackArmed(uint256 indexed poolId, uint64 armBlock, uint64 fallbackEntropyBlock);
     event EntropyPinned(uint256 indexed poolId, bytes32 entropy);
+    event FallbackEntropyPinned(uint256 indexed poolId, bytes32 entropy);
+    event ShuffleAdvanced(uint256 indexed poolId, uint256 progress);
     event BlindSlotBound(uint256 indexed poolId, uint256 indexed tokenId, uint256 packIndex, uint256 slot);
     event SurplusSlotRecovered(uint256 indexed poolId, uint256 indexed slot, address indexed creator);
     event SurplusItemRecovered(uint256 indexed poolId, uint256 indexed slot, uint256 indexed index, address to);
@@ -234,6 +261,9 @@ contract ShrinkPackVault {
     error NotStagedOwner();
     error StagedAssetMissing();
     error SalesStarted();
+    error SalesNotOpen();
+    error CloseIncomplete();
+    error ShuffleNotReady();
     error EntropyExpired();
     error InsufficientGas();
     error BadRecipient();
@@ -290,6 +320,14 @@ contract ShrinkPackVault {
 
     function poolPacks(uint256 poolId) external view returns (uint256[] memory) {
         return _poolPacks[poolId];
+    }
+
+    function salesOpen(uint256 poolId) external view returns (bool) {
+        return poolClose[poolId].salesOpen;
+    }
+
+    function closeComplete(uint256 poolId) external view returns (bool) {
+        return poolClose[poolId].closeComplete;
     }
 
     function isBlindPack(uint256 tokenId) external view returns (bool) {
@@ -354,12 +392,23 @@ contract ShrinkPackVault {
     }
 
     function _isHardwiredQuotron(uint256 id) internal view returns (bool) {
-        (bool ok, bytes memory ret) =
-            HARDWIRED_QUOTRONS.staticcall(abi.encodeWithSelector(0x3ce89687, id)); // hardwiredOwnerOf(uint256)
-        if (!ok || ret.length < 32) return false;
-        address hw = abi.decode(ret, (address));
+        address target = HARDWIRED_QUOTRONS;
+        bytes memory data = abi.encodeWithSelector(0x3ce89687, id); // hardwiredOwnerOf(uint256)
+        bool ok;
+        uint256 retSize;
+        uint256 word;
+        uint256 gasLimit = HARDWIRED_PROBE_GAS;
+        assembly {
+            ok := staticcall(gasLimit, target, add(data, 32), mload(data), 0, 0)
+            retSize := returndatasize()
+            if iszero(lt(retSize, 32)) {
+                returndatacopy(0, 0, 32)
+                word := mload(0)
+            }
+        }
+        if (!ok || retSize < 32) return false;
         // While sealed the vault is the owner; a non-hardwired terminal reports address(0).
-        return hw != address(0);
+        return address(uint160(word)) != address(0);
     }
 
     function _poolProfileBps(uint256 poolId, bool required, IShrinkStreak sv) internal view returns (uint256) {
@@ -429,10 +478,12 @@ contract ShrinkPackVault {
     }
 
     /// @notice Buy a sealed blind pack from an open pool. Burns the pool tier's $SHRINK. Contents unknown until rip.
-    /// @dev Fix #4: only slots already stocked can be sold (packCount < slotCount), so no burn for an unbacked pack.
+    /// @dev Sales stay closed until the curator calls `openSales`. Only slots already stocked can be sold
+    ///      (packCount < slotCount), so no burn for an unbacked pack.
     function buyBlindPack(uint256 poolId) external nonReentrant returns (uint256 tokenId) {
         BlindPool storage p = _pool(poolId);
         if (p.closed) revert PoolClosed();
+        if (!poolClose[poolId].salesOpen) revert SalesNotOpen();
         if (block.timestamp > p.revealDeadline) revert RevealExpired();
         if (p.packCount >= p.slotCount) revert PoolFull();
         if (p.packCount >= MAX_POOL_PACKS) revert PoolFull();
@@ -458,13 +509,13 @@ contract ShrinkPackVault {
         emit PackSealed(tokenId, msg.sender, p.tier, uint8(PackMode.TrueBlind), burned, p.commitment);
     }
 
-    /// @notice Curator deposits one slot of contents. Slots must be stocked before any pack is sold and before
+    /// @notice Curator deposits one slot of contents. Slots must be stocked before `openSales` and before
     ///         the sales deadline, so buyers see a fixed prize set.
     function addBlindSlot(uint256 poolId, Item[] calldata items) external nonReentrant returns (uint256 slot) {
         BlindPool storage p = _pool(poolId);
         if (msg.sender != p.creator) revert NotPoolCreator();
         if (p.closed) revert PoolClosed();
-        if (p.packCount > 0) revert SalesStarted();
+        if (poolClose[poolId].salesOpen) revert SalesStarted();
         if (block.timestamp > p.revealDeadline) revert RevealExpired();
         if (p.slotCount >= MAX_POOL_SLOTS) revert PoolFull();
         slot = p.slotCount;
@@ -476,10 +527,25 @@ contract ShrinkPackVault {
         emit BlindSlotAdded(poolId, slot, items.length);
     }
 
-    /// @notice Close sales. Requires at least one slot per pack sold (fix #2: surplus slots allowed).
-    /// @dev The creator may close any time; after the sales deadline ANYONE may close (fix #4), so buyers never
-    ///      depend on the creator. Fixes the reveal entropy to a future block (fix #6) and gives the curator a
-    ///      separate reveal window of REVEAL_GRACE after closing.
+    /// @notice Curator freezes the slot set and opens pack sales. One-way: no further slots can be added.
+    function openSales(uint256 poolId) external nonReentrant {
+        BlindPool storage p = _pool(poolId);
+        PoolClose storage c = poolClose[poolId];
+        if (msg.sender != p.creator) revert NotPoolCreator();
+        if (p.closed) revert PoolClosed();
+        if (c.salesOpen) revert SalesStarted();
+        if (block.timestamp > p.revealDeadline) revert RevealExpired();
+        if (p.slotCount == 0) revert PoolEmpty();
+        c.salesOpen = true;
+        emit BlindSalesOpened(poolId, p.slotCount);
+    }
+
+    /// @notice Close sales. Requires at least one slot per pack sold (surplus slots allowed).
+    /// @dev The creator may close any time; after the sales deadline ANYONE may close, so buyers never
+    ///      depend on the creator. Fixes the reveal entropy to a future block and gives the curator a
+    ///      separate reveal window of REVEAL_GRACE after closing. Profile caching and streak registration
+    ///      run in bounded chunks (`continueBlindPoolClose`) so every allowed pool size stays under the
+    ///      Ink 16,777,216 per-transaction gas cap. Reveal is blocked until `closeComplete`.
     function closeBlindPool(uint256 poolId) external nonReentrant {
         BlindPool storage p = _pool(poolId);
         PoolExt storage x = poolExt[poolId];
@@ -491,12 +557,68 @@ contract ShrinkPackVault {
         x.closedBlock = uint64(block.number);
         x.entropyBlock = uint64(block.number + ENTROPY_DELAY);
         x.revealDeadline2 = uint64(block.timestamp) + REVEAL_GRACE;
-        // Compute the pool-wide streak profile once (O(slots * items)), not once per pack.
-        IShrinkStreak sv = IShrinkStreak(streakVault);
-        x.poolProfileBps = uint16(_poolProfileBps(poolId, sv.requireEligibleAsset(), sv));
-        x.profileCached = true;
+        PoolClose storage c = poolClose[poolId];
+        c.walkAllEligible = true;
+        c.walkAllBoost = true;
         emit BlindPoolClosed(poolId, p.packCount, x.entropyBlock, x.revealDeadline2);
-        IShrinkStreak(streakVault).onBlindPoolClosed(_poolPacks[poolId]);
+        _continueClose(poolId);
+    }
+
+    /// @notice Permissionless: advance a closed pool's profile walk and pack registration by one bounded chunk.
+    function continueBlindPoolClose(uint256 poolId) external nonReentrant {
+        _continueClose(poolId);
+    }
+
+    function _continueClose(uint256 poolId) internal {
+        BlindPool storage p = _pool(poolId);
+        PoolExt storage x = poolExt[poolId];
+        PoolClose storage c = poolClose[poolId];
+        if (!p.closed) revert PoolNotClosed();
+        if (c.closeComplete) return;
+
+        if (!x.profileCached) {
+            IShrinkStreak sv = IShrinkStreak(streakVault);
+            uint256 n = p.slotCount;
+            uint256 i = c.profileCursor;
+            uint256 end = i + MAX_PROFILE_SLOTS;
+            if (end > n) end = n;
+            while (i < end) {
+                (bool e, bool b) = _profileOfItems(_poolSlots[poolId][i], sv);
+                if (!e) c.walkAllEligible = false;
+                if (!b) c.walkAllBoost = false;
+                unchecked {
+                    ++i;
+                }
+            }
+            c.profileCursor = uint32(i);
+            if (i == n) {
+                bool required = sv.requireEligibleAsset();
+                uint256 bps;
+                if (n > 0 && c.walkAllEligible) bps = c.walkAllBoost ? 12_500 : 10_000;
+                else bps = required ? 0 : 10_000;
+                x.poolProfileBps = uint16(bps);
+                x.profileCached = true;
+            }
+        }
+
+        if (x.profileCached) {
+            uint256[] storage packs = _poolPacks[poolId];
+            uint256 n = packs.length;
+            uint256 i = c.closeCursor;
+            uint256 end = i + MAX_CLOSE_PACKS;
+            if (end > n) end = n;
+            if (end > i) {
+                uint256[] memory batch = new uint256[](end - i);
+                for (uint256 k; k < batch.length; ++k) {
+                    batch[k] = packs[i + k];
+                }
+                IShrinkStreak(streakVault).onBlindPoolClosed(batch);
+                c.closeCursor = uint32(end);
+            }
+            if (c.closeCursor == n) c.closeComplete = true;
+        }
+
+        emit BlindPoolCloseProgress(poolId, c.profileCursor, c.closeCursor, c.closeComplete);
     }
 
     /// @notice Pin the close-time entropy while its block hash is still retrievable (permissionless, optional).
@@ -514,6 +636,24 @@ contract ShrinkPackVault {
         emit EntropyPinned(poolId, h);
     }
 
+    /// @notice Pin the armed fallback entropy while its block hash is still retrievable (permissionless).
+    ///         Once pinned, a skipped finalize window cannot discard that draw.
+    function pinFallbackEntropy(uint256 poolId) external {
+        BlindPool storage p = _pool(poolId);
+        PoolExt storage x = poolExt[poolId];
+        PoolClose storage c = poolClose[poolId];
+        if (!p.closed) revert PoolNotClosed();
+        if (p.revealed) revert AlreadyRevealed();
+        if (!x.fallbackArmed) revert FallbackNotArmed();
+        if (c.fallbackEntropyPinned) return;
+        if (block.number <= x.fallbackEntropyBlock) revert EntropyNotReady();
+        bytes32 h = _blockHash(x.fallbackEntropyBlock);
+        if (h == bytes32(0)) revert EntropyNotReady();
+        c.pinnedFallbackEntropy = h;
+        c.fallbackEntropyPinned = true;
+        emit FallbackEntropyPinned(poolId, h);
+    }
+
     /// @notice Curator reveals the committed secret after closing and after the entropy block.
     /// @dev seed = keccak256(secret, poolId, hash(entropyBlock)) with entropyBlock fixed at close. If that hash
     ///      expires unpinned, the curator loses the reveal right (no re-roll); anyone may then use the fallback.
@@ -522,6 +662,7 @@ contract ShrinkPackVault {
         PoolExt storage x = poolExt[poolId];
         if (msg.sender != p.creator) revert NotPoolCreator();
         if (!p.closed) revert PoolNotClosed();
+        if (!poolClose[poolId].closeComplete) revert CloseIncomplete();
         if (p.revealed) revert AlreadyRevealed();
         if (x.fallbackArmed) revert RevealExpired();
         if (block.timestamp > x.revealDeadline2) revert RevealExpired();
@@ -538,12 +679,16 @@ contract ShrinkPackVault {
     ///      fallbackEntropyBlock = block.number + FALLBACK_DELAY - 1 and ends the curator's reveal right.
     ///      (2) Finalize: once FALLBACK_DELAY blocks have passed (block.number > fallbackEntropyBlock),
     ///      seed = keccak256(hash(fallbackEntropyBlock), poolId, commitment, fallbackMix). The fallback never
-    ///      reuses the close entropy, so the curator cannot compare two known seeds. If the armed hash expires,
-    ///      that window is mixed into fallbackMix and a new future block is armed.
+    ///      reuses the close entropy, so the curator cannot compare two known seeds. Anyone may pin the armed
+    ///      hash with `pinFallbackEntropy` while it is retrievable. If the hash expires unpinned, the skipped
+    ///      block NUMBER is folded into fallbackMix (the hash itself is gone) and a new future block is armed
+    ///      so the pool cannot stick. Reveal-or-abstain remains a curator trust assumption: only the curator
+    ///      knows the secret, and surplus recovery is unchanged after a fallback.
     function finalizeBlindPoolFallback(uint256 poolId) external nonReentrant {
         BlindPool storage p = _pool(poolId);
         PoolExt storage x = poolExt[poolId];
         if (!p.closed) revert PoolNotClosed();
+        if (!poolClose[poolId].closeComplete) revert CloseIncomplete();
         if (p.revealed) revert AlreadyRevealed();
         if (block.timestamp <= x.revealDeadline2) revert RevealNotExpired();
 
@@ -559,13 +704,27 @@ contract ShrinkPackVault {
 
         // Fallback seed is taken only from the block fixed at arm time, never from the close entropy the
         // curator could already evaluate. Reveal-or-abstain is therefore not a choice between two known seeds.
-        bytes32 ent = _blockHash(x.fallbackEntropyBlock);
+        PoolClose storage c = poolClose[poolId];
+        bytes32 ent;
+        if (c.fallbackEntropyPinned) {
+            ent = c.pinnedFallbackEntropy;
+        } else {
+            ent = _blockHash(x.fallbackEntropyBlock);
+            if (ent != bytes32(0)) {
+                c.pinnedFallbackEntropy = ent;
+                c.fallbackEntropyPinned = true;
+                emit FallbackEntropyPinned(poolId, ent);
+            }
+        }
         if (ent == bytes32(0)) {
-            // Armed entropy expired (nobody finalized in the history window): mix this draw into the chain
-            // and arm a new future block so skipping a window does not discard it.
+            // Armed hash expired unpinned. The hash is no longer retrievable, so the block NUMBER is mixed
+            // only as a skip marker; the next seed is an independent draw. Pinning during the history window
+            // is what preserves a draw. Re-arm so the pool cannot stick.
             x.fallbackMix = keccak256(abi.encode(x.fallbackMix, x.fallbackEntropyBlock));
             x.fallbackArmBlock = uint64(block.number);
             x.fallbackEntropyBlock = uint64(block.number + FALLBACK_DELAY - 1);
+            c.fallbackEntropyPinned = false;
+            c.pinnedFallbackEntropy = bytes32(0);
             emit FallbackArmed(poolId, x.fallbackArmBlock, x.fallbackEntropyBlock);
             return;
         }
@@ -645,9 +804,16 @@ contract ShrinkPackVault {
     }
 
     /// @notice Uncapped recovery of one surplus-slot item. Creator only. Reverts if the transfer fails.
-    function recoverSurplusItemFullGas(uint256 poolId, uint256 position, uint256 index) external nonReentrant {
+    ///         `to` may be the creator or another address the creator chooses (e.g. if the creator cannot receive).
+    function recoverSurplusItemFullGas(uint256 poolId, uint256 position, uint256 index, address to)
+        external
+        nonReentrant
+    {
         BlindPool storage p = _pool(poolId);
         if (msg.sender != p.creator) revert NotPoolCreator();
+        if (to == address(0) || to == address(this) || to == address(nft)) revert BadRecipient();
+        address sv = streakVault;
+        if (sv != address(0) && to == sv) revert BadRecipient();
         uint256 slot;
         if (p.packCount == 0) {
             if (block.timestamp <= p.revealDeadline) revert SalesNotEnded();
@@ -662,9 +828,9 @@ contract ShrinkPackVault {
         Item[] storage items = _poolSlots[poolId][slot];
         if (index >= items.length) revert BadIndex();
         if (surplusItemRecovered[poolId][slot][index]) return;
-        _release(items[index], p.creator);
+        _release(items[index], to);
         surplusItemRecovered[poolId][slot][index] = true;
-        emit SurplusItemRecovered(poolId, slot, index, p.creator);
+        emit SurplusItemRecovered(poolId, slot, index, to);
         bool allDone = true;
         for (uint256 i; i < items.length; ++i) {
             if (!surplusItemRecovered[poolId][slot][i]) {
@@ -674,7 +840,7 @@ contract ShrinkPackVault {
         }
         if (allDone) {
             surplusSlotRecovered[poolId][slot] = true;
-            emit SurplusSlotRecovered(poolId, slot, p.creator);
+            emit SurplusSlotRecovered(poolId, slot, to);
         }
     }
 
@@ -800,24 +966,47 @@ contract ShrinkPackVault {
         emit BlindSlotBound(poolId, tokenId, idx, slot);
     }
 
-    /// @dev Permutation value at position pos, advancing the lazy Fisher-Yates table up to pos if needed.
+    /// @notice Permissionless: advance a revealed pool's lazy Fisher-Yates table by up to `maxSteps`
+    ///         (capped at MAX_SHUFFLE_STEPS) so a later high-index rip stays under the Ink per-tx gas cap.
+    function advanceShuffle(uint256 poolId, uint256 maxSteps) external nonReentrant returns (uint256 progress) {
+        BlindPool storage p = _pool(poolId);
+        if (!p.revealed) revert NotRevealed();
+        if (maxSteps == 0 || maxSteps > MAX_SHUFFLE_STEPS) maxSteps = MAX_SHUFFLE_STEPS;
+        progress = _advanceFy(poolId, p, _fyProgress[poolId] + maxSteps);
+        emit ShuffleAdvanced(poolId, progress);
+    }
+
+    function fyProgress(uint256 poolId) external view returns (uint256) {
+        return _fyProgress[poolId];
+    }
+
+    /// @dev Permutation value at position pos. Reverts ShuffleNotReady if more than MAX_SHUFFLE_STEPS
+    ///      unevaluated positions remain, so a high-index rip cannot exceed the per-tx gas cap.
     function _fySlot(uint256 poolId, BlindPool storage p, uint256 pos) internal returns (uint256) {
-        uint256 n = p.slotCount;
-        mapping(uint256 => uint256) storage fy = _fy[poolId];
-        // the table is advanced sequentially; positions are evaluated lazily but in order of need.
-        // Advance from the lowest unevaluated position up to pos.
         uint256 i = _fyProgress[poolId];
-        while (i <= pos) {
+        if (pos >= i && pos - i + 1 > MAX_SHUFFLE_STEPS) revert ShuffleNotReady();
+        _advanceFy(poolId, p, pos + 1);
+        uint256 v = _fy[poolId][pos];
+        return v == 0 ? pos : v - 1;
+    }
+
+    /// @dev Advance the lazy Fisher-Yates table until progress >= end (or slotCount).
+    function _advanceFy(uint256 poolId, BlindPool storage p, uint256 end) internal returns (uint256 i) {
+        uint256 n = p.slotCount;
+        if (end > n) end = n;
+        mapping(uint256 => uint256) storage fy = _fy[poolId];
+        i = _fyProgress[poolId];
+        while (i < end) {
             uint256 j = i + (uint256(keccak256(abi.encode(p.seed, poolId, i))) % (n - i));
             uint256 vi = fy[i] == 0 ? i : fy[i] - 1;
             uint256 vj = fy[j] == 0 ? j : fy[j] - 1;
             fy[i] = vj + 1;
             fy[j] = vi + 1;
-            i++;
+            unchecked {
+                ++i;
+            }
         }
         if (i > _fyProgress[poolId]) _fyProgress[poolId] = uint32(i);
-        uint256 v = fy[pos];
-        return v == 0 ? pos : v - 1;
     }
 
     mapping(uint256 => uint32) private _fyProgress;
@@ -866,12 +1055,19 @@ contract ShrinkPackVault {
                     }
                     emit ERC721Unstaged(msg.sender, it.token, it.id);
                 } else {
+                    // Before-pull ownership check: a non-standard ERC-721 that ignores `from` must not
+                    // re-seal an NFT the vault already holds.
+                    (bool okBefore, bytes memory retBefore) =
+                        it.token.staticcall(abi.encodeWithSelector(0x6352211e, it.id));
+                    if (!okBefore || retBefore.length < 32 || abi.decode(retBefore, (address)) != msg.sender) {
+                        revert BadItem();
+                    }
                     _pullToken = it.token;
                     _pullTokenId = it.id;
                     _call(it.token, abi.encodeWithSelector(0x42842e0e, msg.sender, address(this), it.id)); // safeTransferFrom
                     _pullToken = address(0);
                     _pullTokenId = 0;
-                    // fix #13: verify the NFT actually arrived
+                    // verify the NFT actually arrived
                     (bool ok, bytes memory ret) = it.token.staticcall(abi.encodeWithSelector(0x6352211e, it.id));
                     if (!ok || ret.length < 32 || abi.decode(ret, (address)) != address(this)) revert BadItem();
                 }
