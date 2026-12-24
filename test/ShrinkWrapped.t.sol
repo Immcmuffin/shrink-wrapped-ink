@@ -530,6 +530,8 @@ contract ShrinkWrappedTest is Test {
             vm.prank(carol);
             vault.addBlindSlot(poolId, _one(address(tok), (i + 1) * 10e18));
         }
+        vm.prank(carol);
+        vault.openSales(poolId);
         for (uint256 i; i < 3; i++) {
             address buyer = i == 2 ? carol : (i == 0 ? alice : bob);
             vm.prank(buyer);
@@ -581,9 +583,11 @@ contract ShrinkWrappedTest is Test {
         uint256 poolId = vault.createBlindPool(ShrinkPackVault.SealTier.Standard, keccak256("c"), 2 days);
         vm.prank(carol);
         vault.addBlindSlot(poolId, _one(address(tok), 1e18));
+        vm.prank(carol);
+        vault.openSales(poolId);
         vm.prank(alice);
         vault.buyBlindPack(poolId);
-        // surplus slot must be stocked before any pack is sold
+        // surplus slot must be stocked before sales open
         vm.prank(carol);
         vm.expectRevert(ShrinkPackVault.SalesStarted.selector);
         vault.addBlindSlot(poolId, _one(address(tok), 1e18));

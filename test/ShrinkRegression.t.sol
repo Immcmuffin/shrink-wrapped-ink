@@ -104,6 +104,10 @@ contract ShrinkRegressionTest is Test {
     }
 
     function _buy(uint256 poolId, address who) internal returns (uint256) {
+        if (!vault.salesOpen(poolId)) {
+            vm.prank(carol);
+            vault.openSales(poolId);
+        }
         vm.prank(who);
         return vault.buyBlindPack(poolId);
     }
@@ -111,6 +115,13 @@ contract ShrinkRegressionTest is Test {
     function _close(uint256 poolId) internal {
         vm.prank(carol);
         vault.closeBlindPool(poolId);
+        _finishClose(poolId);
+    }
+
+    function _finishClose(uint256 poolId) internal {
+        while (!vault.closeComplete(poolId)) {
+            vault.continueBlindPoolClose(poolId);
+        }
     }
 
     function _reveal(uint256 poolId, bytes32 secret) internal {
@@ -294,6 +305,7 @@ contract ShrinkRegressionTest is Test {
         vm.warp(block.timestamp + 1 hours + 1);
         // anyone may close after the sales deadline
         vault.closeBlindPool(pid);
+        _finishClose(pid);
         _reveal(pid, secret);
         vm.prank(alice);
         vault.ripSeal(a);
@@ -426,7 +438,7 @@ contract ShrinkRegressionTest is Test {
         uint256 pid = _pool("m4", 1 hours);
         uint256 before = shrink.balanceOf(alice);
         vm.prank(alice);
-        vm.expectRevert(ShrinkPackVault.PoolFull.selector);
+        vm.expectRevert(ShrinkPackVault.SalesNotOpen.selector);
         vault.buyBlindPack(pid);
         assertEq(shrink.balanceOf(alice), before, "no burn");
         _slot(pid, 1e18);
@@ -448,6 +460,7 @@ contract ShrinkRegressionTest is Test {
         vm.warp(block.timestamp + 1 hours + 1);
         vm.prank(dave);
         vault.closeBlindPool(pid);
+        _finishClose(pid);
         vm.warp(block.timestamp + 1 days + 1);
         vault.finalizeBlindPoolFallback(pid);
         vm.roll(block.number + 256);
@@ -719,8 +732,10 @@ contract ShrinkRegressionTest is Test {
         hookTok.approve(address(vault), type(uint256).max);
         vault.addBlindSlot(pid, _one(address(tok), 1e18));
         vault.addBlindSlot(pid, _one(address(hookTok), 1e18));
+        vault.openSales(pid);
         vm.stopPrank();
-        _buy(pid, alice);
+        vm.prank(alice);
+        vault.buyBlindPack(pid);
         assertTrue(cb.tried(), "sender callback fired during addBlindSlot");
         assertFalse(cb.closedOk(), "close from callback blocked by nonReentrant");
         (,,,,,,,,, bool closed,) = vault.pools(pid);

@@ -1,6 +1,8 @@
 # Shrink Wrapped ($SHRINK) — Ink L2 contracts
 
-Foundry suite for Shrink Wrapped on **Ink L2 (chain 57073)**, hardened after the IMD audit (job `44409cd0-2da7-4a07-9b52-ed949c2fc9ec`) and the IMD re-audit (job `1d1c1207-b400-4912-a0fa-d01af2e44141`) at commit `3aa7de3272c2cee43c4a6c2ec19069794370ee04`.
+Foundry suite for Shrink Wrapped on **Ink L2 (chain 57073)**, hardened after the IMD audit (job `44409cd0-2da7-4a07-9b52-ed949c2fc9ec`), the IMD re-audit (job `1d1c1207-b400-4912-a0fa-d01af2e44141`), and the final IMD re-audit (job `676657c6-ea23-41d0-9132-7d81e4152325`) of commit `a16f4a3d1dd51b238541bab9ebe17943cccc317a`.
+
+Ink's block gas limit is 30,000,000. The limit that binds a single transaction is the EIP-7825 cap of **16,777,216** gas.
 
 ## Core contracts
 
@@ -25,16 +27,32 @@ Foundry suite for Shrink Wrapped on **Ink L2 (chain 57073)**, hardened after the
 
 ## Audit status
 
-The first IMD audit (`imd-audit-report.md`, job `44409cd0`) and the re-audit of commit `3aa7de3` (job `1d1c1207`) are the source of the findings below. Regression tests live in `test/ShrinkRegression.t.sol` and `test/ShrinkReaudit.t.sol`.
+The first IMD audit (`imd-audit-report.md`, job `44409cd0`), the re-audit of commit `3aa7de3` (job `1d1c1207`), and the final re-audit of commit `a16f4a3` (job `676657c6`) are the source of the findings below. Regression tests live in `test/ShrinkRegression.t.sol`, `test/ShrinkReaudit.t.sol`, and `test/ShrinkFinalAudit.t.sol`.
 
-### Re-audit findings (job `1d1c1207`)
+### Final re-audit findings (job `676657c6`)
+
+Gas figures below are from `forge test` with `vm.cool` on the vault, streak vault, seal NFT, and item tokens, so the measured call pays cold-storage costs. Each call is also sent with a 16,777,216 gas ceiling.
 
 | # | Severity | Disposition |
 |---|---|---|
-| 1 | Critical | **Fixed.** Blind packs settle (zero weight) and set `nextEpoch` to the close epoch before the pool profile is written, so they cannot claim epochs they were absent from. |
-| 2 | High | **Fixed.** Pool streak profile is computed once at `closeBlindPool` and cached. A 128-pack / 128-NFT-slot close uses **3,824,414** gas (Ink block limit 30,000,000). |
-| 3 | Medium | **Fixed.** Expired unpinned close entropy ends the curator reveal right (`EntropyExpired`); fallback seeds only from the armed future block and mixes skipped windows. |
-| 4 | Medium | **Fixed.** `addBlindSlot` reverts after any pack is sold or after the sales deadline. |
+| 1 | High | **Fixed.** `closeBlindPool` only freezes the pool and runs one bounded chunk. Anyone can call `continueBlindPoolClose` until `closeComplete`. Profile walk is 4 slots per call; streak registration is 64 packs per call. Cold `closeBlindPool` of a 1,024-pack Standard pool: **111,768** gas. Worst cold `continueBlindPoolClose`: **1,540,039** gas. A 16×12 Collector Slab close chunk: **303,218** gas. All are under the Ink 16,777,216 per-tx cap. Reveal stays blocked until close completes. |
+| 2 | Medium | **Fixed.** Blind packs keep profile 0 until registration, so `onBlindPoolClosed` skips `_settle` and sets `nextEpoch` to `closedEpochs`. Cold close after **365** funded epochs: **111,777** gas. Blind packs still earn nothing for epochs before registration, and the streak vault stays solvent. |
+| 3 | Medium | **Fixed.** The curator stocks every slot, then calls `openSales`. `buyBlindPack` reverts `SalesNotOpen` before that, and `addBlindSlot` reverts `SalesStarted` after it. |
+| 4 | Low | **Fixed.** Anyone can `pinFallbackEntropy` while the armed hash is retrievable. A pinned draw finalizes even after the history window. If nobody pins and the hash expires, the block NUMBER is mixed as a skip marker and a new window is armed so the pool cannot stick. Reveal-or-abstain remains a curator trust assumption. |
+| 5 | Low | **Fixed.** Permissionless `advanceShuffle(poolId, maxSteps)` advances at most 200 Fisher-Yates positions. A rip or surplus recovery that still needs more than 200 steps reverts `ShuffleNotReady`. Worst cold `advanceShuffle`: **8,199,104** gas. Cold high-index rip after the table is advanced: **311,570** gas. |
+| 6 | Low | **Fixed.** `recoverSurplusItemFullGas(poolId, position, index, to)` lets the creator name a recipient, with the same forbidden addresses as `releaseItemFullGas`. |
+| 7 | Low | **Fixed.** ERC-721 pulls require `ownerOf(id) == msg.sender` before `safeTransferFrom` and `ownerOf(id) == address(this)` after. |
+| 8 | Info | **Fixed.** `hardwiredOwnerOf` is a `staticcall` capped at 100,000 gas that copies at most 32 bytes of return data. A burning probe costs the pool its boost, and close still completes. |
+| 9 | Info | **Fixed.** This README lists current dispositions, the 16,777,216 per-tx cap, and the measured gas figures. |
+
+### Prior re-audit findings (job `1d1c1207`)
+
+| # | Severity | Disposition |
+|---|---|---|
+| 1 | Critical | **Fixed.** Blind packs have zero weight until close registration and set `nextEpoch` to the registration epoch before the pool profile is written. |
+| 2 | High | **Fixed.** Close is batched (see final re-audit #1). The old one-shot 128-pack measurement is no longer the close path. |
+| 3 | Medium | **Fixed.** Expired unpinned close entropy ends the curator reveal right (`EntropyExpired`). Fallback pinning is covered by final re-audit #4. |
+| 4 | Medium | **Fixed.** Slots freeze at `openSales`, which the curator calls after stocking (final re-audit #3). |
 | 5 | Medium | **Fixed.** Ripper-only `releaseItemFullGas` forwards all gas, reverts on failure, and may name a recipient. |
 | 6 | Low | **Fixed.** Starved `releaseItems` / `_tryRelease` reverts `InsufficientGas` instead of recording a skip. |
 | 7 | Low | **Fixed.** `onPackTransfer` settles every closed epoch earned by the seller. |
@@ -43,15 +61,15 @@ The first IMD audit (`imd-audit-report.md`, job `44409cd0`) and the re-audit of 
 | 10 | Low | **Accepted / deferred.** `notifyRipped` still clears only the single-token approval. Operator (`setApprovalForAll`) listings can still move a freshly ripped souvenir; buyers should check `isTornWrapper()`. |
 | 11 | Low | **Accepted / deferred.** Rebasing / balance-changing ERC-20s are still released as the recorded amount. Do not seal rebasing tokens. |
 | 12 | Low | **Accepted / deferred.** Transfer credit is booked to the transferring address. A contract that holds a pack must be able to call `withdrawCredit()` or those rewards stay in the vault. |
-| 13 | Low | **Accepted / deferred.** Lazy Fisher-Yates still charges the first high-index rip for unevaluated prefix positions. Caps remain 1024 packs / 2048 slots. |
-| 14 | Low | **Fixed.** Surplus recovery is per item; a failing token no longer locks the rest of the slot. `recoverSurplusItemFullGas` is the uncapped creator retry. |
+| 13 | Low | **Fixed.** See final re-audit #5. Caps remain 1024 packs / 2048 slots. |
+| 14 | Low | **Fixed.** Surplus recovery is per item. `recoverSurplusItemFullGas` is the uncapped creator retry and may name a recipient. |
 | 15 | Low | **Fixed.** `_expectingPull` is scoped to the `(token, tokenId)` being pulled. |
 | 16 | Low | **Fixed.** An ERC-20 deposit is rejected if `ownerOf(amount)` returns the vault (non-ERC-165 NFTs). |
-| 17 | Low | **Fixed.** Hardwired QUOTRON eligibility and boost require live `hardwiredOwnerOf(id) != 0`. |
+| 17 | Low | **Fixed.** Hardwired QUOTRON eligibility and boost require live `hardwiredOwnerOf(id) != 0`, probed with a 100,000 gas cap. |
 | 18 | Info | **Partially fixed.** `totalAllocated` NatSpec now describes a cumulative settled total. No on-chain solvency assert was added. |
 | 19 | Info | **Accepted.** Deploy script still falls back to `msg.sender` if `ALLOWLIST_CURATOR` is unset. Set the curator explicitly to a multisig or timelock before any broadcast. |
 | 20 | Info | **Accepted.** QUOTRONS 25% has no exit other than the converter. |
-| 21 | Info | **Accepted.** QUOTRONS is an upgradeable proxy; validator policy can strand sealed terminals. Direct-push and current level-3 release are covered by Ink fork tests. |
+| 21 | Info | **Accepted.** QUOTRONS is an upgradeable proxy; validator policy can strand sealed terminals. Direct-push and current level-3 release are covered by Ink fork tests. The `hardwiredOwnerOf` probe is gas-capped. |
 | 22 | Info | **Fixed.** This README lists current dispositions and trust assumptions. |
 
 ### Remaining trust assumptions
@@ -60,7 +78,10 @@ The first IMD audit (`imd-audit-report.md`, job `44409cd0`) and the re-audit of 
 - The allowlist curator can add or remove collections and thereby steer who earns streak ETH. The curator cannot touch ETH or packed assets.
 - Blind-pool reveal entropy uses block hashes (plus the curator secret). The Ink sequencer that chooses block contents is a trust assumption for every candidate hash.
 - If close entropy expires unpinned, the curator cannot reveal; anyone may finalize through the two-step fallback after `REVEAL_GRACE`.
-- Surplus slots are allowed only if stocked **before** the first pack sale. Buyers see a fixed slot set at purchase.
+- If fallback entropy expires unpinned, that draw is discarded and a new window is armed. Pin with `pinFallbackEntropy` while the hash is retrievable (about 8,191 blocks on Ink).
+- Reveal-or-abstain: only the curator knows the secret, so the curator can stay silent and force the fallback. Surplus recovery is unchanged after a fallback.
+- Surplus slots are allowed only if stocked **before** `openSales`. Buyers see a fixed slot set once sales are open.
+- A large pool close is permissionless but multi-transaction: anyone must call `continueBlindPoolClose` until `closeComplete`. Packs registered after later epochs have closed skip those epochs, because the epoch divisors did not include them.
 - Direct-push ERC-721C sealing, Hardwired QUOTRON 1.25× combo boost, and the `ShrinkFeeRouter` 75/25 split are unchanged.
 
 Supporting files:
@@ -69,6 +90,7 @@ Supporting files:
 - `test/ShrinkWrapped.t.sol` — unit and fuzz tests
 - `test/ShrinkRegression.t.sol` — first-audit and QUOTRONS regression tests
 - `test/ShrinkReaudit.t.sol` — re-audit regression and gas tests
+- `test/ShrinkFinalAudit.t.sol` — final re-audit regression and cold-storage gas tests
 - `test/ShrinkInkFork.t.sol` — Ink fork tests (skipped if the RPC is unreachable)
 - `LAUNCH_KIT.md` — launch notes and design decisions
 - `imd-audit-report.md` — first IMD audit report
@@ -84,7 +106,7 @@ forge install foundry-rs/forge-std
 forge test
 ```
 
-Current result: **105 passed, 0 failed**.
+Current result: **115 passed, 0 failed**.
 
 Ink fork tests use `https://rpc-gel.inkonchain.com` (also named `ink` in `foundry.toml`):
 

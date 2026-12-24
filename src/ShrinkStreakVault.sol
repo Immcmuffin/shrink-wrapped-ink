@@ -422,16 +422,18 @@ contract ShrinkStreakVault {
     }
 
     /// @notice Called by the pack vault when a blind pool closes (contents fixed): lock each pack's profile.
+    /// @dev Blind packs are registered with profile 0, so `_settle` cannot accrue anything for epochs before
+    ///      this call. Skipping that walk keeps registration O(1) per pack no matter how many epochs passed
+    ///      since purchase. `nextEpoch` is set to `closedEpochs` BEFORE the real profile is written, so a
+    ///      pack first earns in the epoch it is registered and the vault stays solvent. The pack vault
+    ///      registers packs in bounded batches; a pack registered after later epochs have closed skips those
+    ///      epochs too, because their divisors did not include it.
     function onBlindPoolClosed(uint256[] calldata tokenIds) external {
         if (msg.sender != packVault) revert NotPackVault();
         _closeAll();
         for (uint256 i; i < tokenIds.length; ++i) {
             Pack storage p = packs[tokenIds[i]];
             if (!p.registered || p.profileLocked) continue;
-            // Blind packs had profile 0 (zero weight) for every epoch before close, so those epochs'
-            // divisors never included them. Settle / skip that history BEFORE writing a non-zero profile,
-            // otherwise the next claim would pay unbacked retroactive rewards and drain the vault.
-            _settle(tokenIds[i]);
             p.nextEpoch = uint64(closedEpochs);
             if (!p.ripped) _removeFromTotals(p);
             p.profileBps = _profile(tokenIds[i]);
