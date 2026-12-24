@@ -1,6 +1,6 @@
 # Shrink Wrapped ($SHRINK) — Ink L2 contracts
 
-Foundry suite for Shrink Wrapped on **Ink L2 (chain 57073)**, hardened after the IMD audit (job `44409cd0-2da7-4a07-9b52-ed949c2fc9ec`) and extended with the QUOTRONS ecosystem integration.
+Foundry suite for Shrink Wrapped on **Ink L2 (chain 57073)**, hardened after the IMD audit (job `44409cd0-2da7-4a07-9b52-ed949c2fc9ec`) and the IMD re-audit (job `1d1c1207-b400-4912-a0fa-d01af2e44141`) at commit `3aa7de3272c2cee43c4a6c2ec19069794370ee04`.
 
 ## Core contracts
 
@@ -20,21 +20,58 @@ Foundry suite for Shrink Wrapped on **Ink L2 (chain 57073)**, hardened after the
 
 - Sealing stays permissionless for any Ink asset.
 - Streak rewards default to requiring at least one allowlisted collection: **Hardwired QUOTRONS** (`0x69b56842c64bBEAa58A7B7659761059E34147Be1`), **Templars of the Storm** (`0x46625E7de9894D83fca49E79cB53B5C25550cE99`), **PRTSCN** (`0x3eA71c6abDE8a1b3CF6E5683761a7378B4e9E448`).
-- A pack holding a Hardwired QUOTRON plus a Templar or PRTSCN gets a flat **1.25×** boost, snapshotted at seal time (at pool close for blind packs), so removing a collection later never slashes sealed packs.
+- A pack holding a Hardwired QUOTRON plus a Templar or PRTSCN gets a flat **1.25×** boost, snapshotted at seal time (at pool close for blind packs), so removing a collection later never slashes sealed packs. Hardwired status is read live from `hardwiredOwnerOf(id)` on `0x69b56842c64bBEAa58A7B7659761059E34147Be1`; a terminal the collection reports as not hardwired (`hardwiredOwnerOf == 0`) does not count as eligible or boosted.
 - Rewards are 100% ETH-denominated.
 
-## Audit fixes
+## Audit status
 
-Critical #1, High #2–3, Medium #4–8, and Lows #12–19 from `imd-audit-report.md` are fixed, with regression tests in `test/ShrinkRegression.t.sol`.
+The first IMD audit (`imd-audit-report.md`, job `44409cd0`) and the re-audit of commit `3aa7de3` (job `1d1c1207`) are the source of the findings below. Regression tests live in `test/ShrinkRegression.t.sol` and `test/ShrinkReaudit.t.sol`.
+
+### Re-audit findings (job `1d1c1207`)
+
+| # | Severity | Disposition |
+|---|---|---|
+| 1 | Critical | **Fixed.** Blind packs settle (zero weight) and set `nextEpoch` to the close epoch before the pool profile is written, so they cannot claim epochs they were absent from. |
+| 2 | High | **Fixed.** Pool streak profile is computed once at `closeBlindPool` and cached. A 128-pack / 128-NFT-slot close uses **3,824,414** gas (Ink block limit 30,000,000). |
+| 3 | Medium | **Fixed.** Expired unpinned close entropy ends the curator reveal right (`EntropyExpired`); fallback seeds only from the armed future block and mixes skipped windows. |
+| 4 | Medium | **Fixed.** `addBlindSlot` reverts after any pack is sold or after the sales deadline. |
+| 5 | Medium | **Fixed.** Ripper-only `releaseItemFullGas` forwards all gas, reverts on failure, and may name a recipient. |
+| 6 | Low | **Fixed.** Starved `releaseItems` / `_tryRelease` reverts `InsufficientGas` instead of recording a skip. |
+| 7 | Low | **Fixed.** `onPackTransfer` settles every closed epoch earned by the seller. |
+| 8 | Low | **Fixed.** `claim` persists progress through leading zero-reward epochs; `pendingRewards` walks every closed epoch; permissionless `settle(tokenId)` is available. |
+| 9 | Low | **Accepted / deferred.** End-of-epoch weight split is the documented reward rule. Changing it (time-weighting, or sealing-before-epoch-start) is a product decision. Permissionless `ShrinkFeeRouter.distribute()` timing remains a trust assumption. |
+| 10 | Low | **Accepted / deferred.** `notifyRipped` still clears only the single-token approval. Operator (`setApprovalForAll`) listings can still move a freshly ripped souvenir; buyers should check `isTornWrapper()`. |
+| 11 | Low | **Accepted / deferred.** Rebasing / balance-changing ERC-20s are still released as the recorded amount. Do not seal rebasing tokens. |
+| 12 | Low | **Accepted / deferred.** Transfer credit is booked to the transferring address. A contract that holds a pack must be able to call `withdrawCredit()` or those rewards stay in the vault. |
+| 13 | Low | **Accepted / deferred.** Lazy Fisher-Yates still charges the first high-index rip for unevaluated prefix positions. Caps remain 1024 packs / 2048 slots. |
+| 14 | Low | **Fixed.** Surplus recovery is per item; a failing token no longer locks the rest of the slot. `recoverSurplusItemFullGas` is the uncapped creator retry. |
+| 15 | Low | **Fixed.** `_expectingPull` is scoped to the `(token, tokenId)` being pulled. |
+| 16 | Low | **Fixed.** An ERC-20 deposit is rejected if `ownerOf(amount)` returns the vault (non-ERC-165 NFTs). |
+| 17 | Low | **Fixed.** Hardwired QUOTRON eligibility and boost require live `hardwiredOwnerOf(id) != 0`. |
+| 18 | Info | **Partially fixed.** `totalAllocated` NatSpec now describes a cumulative settled total. No on-chain solvency assert was added. |
+| 19 | Info | **Accepted.** Deploy script still falls back to `msg.sender` if `ALLOWLIST_CURATOR` is unset. Set the curator explicitly to a multisig or timelock before any broadcast. |
+| 20 | Info | **Accepted.** QUOTRONS 25% has no exit other than the converter. |
+| 21 | Info | **Accepted.** QUOTRONS is an upgradeable proxy; validator policy can strand sealed terminals. Direct-push and current level-3 release are covered by Ink fork tests. |
+| 22 | Info | **Fixed.** This README lists current dispositions and trust assumptions. |
+
+### Remaining trust assumptions
+
+- Contracts are immutable and adminless. Defects cannot be patched after deployment.
+- The allowlist curator can add or remove collections and thereby steer who earns streak ETH. The curator cannot touch ETH or packed assets.
+- Blind-pool reveal entropy uses block hashes (plus the curator secret). The Ink sequencer that chooses block contents is a trust assumption for every candidate hash.
+- If close entropy expires unpinned, the curator cannot reveal; anyone may finalize through the two-step fallback after `REVEAL_GRACE`.
+- Surplus slots are allowed only if stocked **before** the first pack sale. Buyers see a fixed slot set at purchase.
+- Direct-push ERC-721C sealing, Hardwired QUOTRON 1.25× combo boost, and the `ShrinkFeeRouter` 75/25 split are unchanged.
 
 Supporting files:
 
 - `script/DeployShrinkWrapped.s.sol` — dry-run deployment planner (reads `SHRINK_TOKEN`, optional `ALLOWLIST_CURATOR`; deploys the router at 75/25)
 - `test/ShrinkWrapped.t.sol` — unit and fuzz tests
-- `test/ShrinkRegression.t.sol` — audit-fix and QUOTRONS regression tests
+- `test/ShrinkRegression.t.sol` — first-audit and QUOTRONS regression tests
+- `test/ShrinkReaudit.t.sol` — re-audit regression and gas tests
 - `test/ShrinkInkFork.t.sol` — Ink fork tests (skipped if the RPC is unreachable)
 - `LAUNCH_KIT.md` — launch notes and design decisions
-- `imd-audit-report.md` — IMD audit report
+- `imd-audit-report.md` — first IMD audit report
 
 Compiler settings (`foundry.toml`): Solidity `0.8.26`, Cancun, optimizer on (200 runs), `via_ir = true`, `bytecode_hash = "none"`.
 
@@ -47,7 +84,7 @@ forge install foundry-rs/forge-std
 forge test
 ```
 
-Current result: **90 passed, 0 failed**.
+Current result: **105 passed, 0 failed**.
 
 Ink fork tests use `https://rpc-gel.inkonchain.com` (also named `ink` in `foundry.toml`):
 
@@ -68,7 +105,7 @@ Some Ink collections, notably **Hardwired QUOTRONS** (`0x69b56842c64bBEAa58A7B76
 Safety rules:
 - Only direct holder pushes are staged. Pushes by a third-party operator (`operator != from`) and mints straight to the vault (`from == address(0)`) revert with `DirectPushOnly()`.
 - Only the depositor can seal or withdraw a staged NFT. Another account listing it falls back to the normal pull, which fails because the vault already holds it.
-- The vault's own pulls are never staged (guarded by an internal `_expectingPull` flag), and neither are ShrinkSealNFT packs.
+- The vault's own pulls are never staged (the expected `(token, tokenId)` is recorded for the pull), and neither are ShrinkSealNFT packs. Any other NFT that arrives during a pull is staged or rejected under the normal direct-push rules.
 - Holders must use `safeTransferFrom`. A plain `transferFrom` into the vault skips the receiver hook, so the NFT is not staged and cannot be recovered.
 - A staged NFT sits in the vault until its depositor seals or withdraws it. Nothing else can move it, and the vault stays adminless with no sweep.
 

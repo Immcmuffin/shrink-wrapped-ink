@@ -7,7 +7,14 @@ import {ShrinkSealNFT} from "../src/ShrinkSealNFT.sol";
 import {ShrinkStreakVault} from "../src/ShrinkStreakVault.sol";
 import {ShrinkFeeRouter} from "../src/ShrinkFeeRouter.sol";
 import {MockERC20, MockERC721, MockERC1155} from "./mocks/Mocks.sol";
-import {PhantomToken, ERC721AsERC20, SwitchERC20, CloseOnCallback, CallbackERC20} from "./mocks/RegressionMocks.sol";
+import {
+    PhantomToken,
+    ERC721AsERC20,
+    SwitchERC20,
+    CloseOnCallback,
+    CallbackERC20,
+    MockHardwiredQUOTRON
+} from "./mocks/RegressionMocks.sol";
 
 /// @notice Regression tests for the IMD audit (commit da94ef8) plus QUOTRONS ecosystem integration.
 contract ShrinkRegressionTest is Test {
@@ -403,13 +410,13 @@ contract ShrinkRegressionTest is Test {
         _close(pid);
         skip(2 days);
         vault.finalizeBlindPoolFallback(pid);
-        (,,, uint64 arm, uint64 entBlock,,,) = vault.poolExt(pid);
+        (,,, uint64 arm, uint64 entBlock,,,,,,) = vault.poolExt(pid);
         assertEq(entBlock, arm + vault.FALLBACK_DELAY() - 1, "entropy block fixed in the future at arm time");
         vm.roll(vm.getBlockNumber() + 300);
         vault.finalizeBlindPoolFallback(pid);
         (,, bytes32 seed,,,,,,,,) = vault.pools(pid);
         bytes32 ent = blockhash(entBlock);
-        assertEq(seed, keccak256(abi.encode(ent, pid, keccak256(abi.encode(secret, carol)))));
+        assertEq(seed, keccak256(abi.encode(ent, pid, keccak256(abi.encode(secret, carol)), bytes32(0))));
         assertTrue(seed != keccak256(abi.encode(blockhash(block.number - 1), pid, keccak256(abi.encode(secret, carol)))));
     }
 
@@ -493,7 +500,7 @@ contract ShrinkRegressionTest is Test {
         _buy(pid, alice);
         uint256 closeBlock = block.number;
         _close(pid);
-        (, uint64 entBlock,,,,,,) = vault.poolExt(pid);
+        (, uint64 entBlock,,,,,,,,,) = vault.poolExt(pid);
         assertEq(entBlock, closeBlock + 5);
         // cannot reveal in close block or before entropy block
         vm.prank(carol);
@@ -536,10 +543,10 @@ contract ShrinkRegressionTest is Test {
         _slot(pid, 1e18);
         _buy(pid, alice);
         _close(pid);
-        (, uint64 entBlock,,,,,,) = vault.poolExt(pid);
+        (, uint64 entBlock,,,,,,,,,) = vault.poolExt(pid);
         vm.roll(uint256(entBlock) + 10);
         vault.pinEntropy(pid);
-        (,,,,,, bool pinned, bytes32 pinnedHash) = vault.poolExt(pid);
+        (,,,,,, bool pinned, bytes32 pinnedHash,,,) = vault.poolExt(pid);
         assertTrue(pinned);
         assertEq(pinnedHash, blockhash(entBlock));
         // far beyond any block-hash history
@@ -550,28 +557,22 @@ contract ShrinkRegressionTest is Test {
         assertEq(seed, keccak256(abi.encode(secret, pid, pinnedHash)));
     }
 
-    function test_M6_ExpiredUnpinnedEntropyRollsFutureBlock() public {
+    function test_M6_ExpiredUnpinnedEntropyCannotBeRerolled() public {
         bytes32 secret = "m6d";
         uint256 pid = _pool(secret, 1 hours);
         _slot(pid, 1e18);
         _buy(pid, alice);
         _close(pid);
+        (, uint64 entBlock,,,,,,,,,) = vault.poolExt(pid);
         // advance past 256-block window without pinning entropy
         vm.roll(vm.getBlockNumber() + 300);
-        uint256 rollBlock = vm.getBlockNumber();
         vm.prank(carol);
+        vm.expectRevert(ShrinkPackVault.EntropyExpired.selector);
         vault.revealBlindPool(pid, secret);
         (,,,,,,,,,, bool revealed) = vault.pools(pid);
-        assertFalse(revealed, "expired unpinned entropy must not reveal with a predictable seed");
-        (, uint64 newEntBlock,,,,,,) = vault.poolExt(pid);
-        assertEq(newEntBlock, rollBlock + vault.ENTROPY_DELAY(), "rolls to fresh future entropy block");
-        // once past newEntBlock, reveal succeeds using the new blockhash
-        vm.roll(uint256(newEntBlock) + 1);
-        vm.prank(carol);
-        vault.revealBlindPool(pid, secret);
-        (,, bytes32 seed,,,,,,,, bool revealedAfter) = vault.pools(pid);
-        assertTrue(revealedAfter);
-        assertEq(seed, keccak256(abi.encode(secret, pid, blockhash(newEntBlock))));
+        assertFalse(revealed, "expired unpinned entropy must not reveal");
+        (, uint64 stillEnt,,,,,,,,,) = vault.poolExt(pid);
+        assertEq(stillEnt, entBlock, "entropy block is not re-rolled");
     }
 
     // ============================================================ Medium #7
@@ -717,10 +718,9 @@ contract ShrinkRegressionTest is Test {
         tok.approve(address(vault), type(uint256).max);
         hookTok.approve(address(vault), type(uint256).max);
         vault.addBlindSlot(pid, _one(address(tok), 1e18));
+        vault.addBlindSlot(pid, _one(address(hookTok), 1e18));
         vm.stopPrank();
         _buy(pid, alice);
-        vm.prank(address(cb));
-        vault.addBlindSlot(pid, _one(address(hookTok), 1e18));
         assertTrue(cb.tried(), "sender callback fired during addBlindSlot");
         assertFalse(cb.closedOk(), "close from callback blocked by nonReentrant");
         (,,,,,,,,, bool closed,) = vault.pools(pid);
@@ -782,7 +782,7 @@ contract ShrinkRegressionTest is Test {
         list[1] = TEMPLARS;
         list[2] = PRTSCN;
         _deploy(true, list);
-        vm.etch(HQ, address(n721).code);
+        vm.etch(HQ, address(new MockHardwiredQUOTRON()).code);
         vm.etch(TEMPLARS, address(n721).code);
         vm.etch(PRTSCN, address(n721).code);
     }
@@ -916,12 +916,12 @@ contract ShrinkRegressionTest is Test {
     function test_Q_BoostFlatAndRemovalDoesNotSlashSealedPacks() public {
         _deployQuotrons();
         // Pack 2 Hardwired QUOTRONS + 1 Templar + 1 PRTSCN (4 items) -> still flat 1.25x, never stacks
-        MockERC721(HQ).mint(alice, 101);
-        MockERC721(HQ).mint(alice, 102);
+        MockHardwiredQUOTRON(HQ).mint(alice, 101);
+        MockHardwiredQUOTRON(HQ).mint(alice, 102);
         MockERC721(TEMPLARS).mint(alice, 201);
         MockERC721(PRTSCN).mint(alice, 301);
         vm.startPrank(alice);
-        MockERC721(HQ).setApprovalForAll(address(vault), true);
+        MockHardwiredQUOTRON(HQ).setApprovalForAll(address(vault), true);
         MockERC721(TEMPLARS).setApprovalForAll(address(vault), true);
         MockERC721(PRTSCN).setApprovalForAll(address(vault), true);
         ShrinkPackVault.Item[] memory stacked = new ShrinkPackVault.Item[](4);

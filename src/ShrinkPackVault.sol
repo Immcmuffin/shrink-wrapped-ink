@@ -90,6 +90,9 @@ contract ShrinkPackVault {
         bool fallbackArmed;
         bool entropyPinned;
         bytes32 pinnedEntropy;
+        uint16 poolProfileBps; // cached at close so streakProfileBps is O(1) per pack
+        bool profileCached;
+        bytes32 fallbackMix; // hash-chain of skipped fallback entropy windows
     }
 
 
@@ -148,6 +151,7 @@ contract ShrinkPackVault {
     /// @dev Lazy Fisher-Yates swap table per pool: value stored is slot + 1 (0 = identity).
     mapping(uint256 => mapping(uint256 => uint256)) private _fy;
     mapping(uint256 => mapping(uint256 => bool)) public surplusSlotRecovered;
+    mapping(uint256 => mapping(uint256 => mapping(uint256 => bool))) public surplusItemRecovered;
 
     // rip escape hatch (fix #7)
     mapping(uint256 => address) public ripper;
@@ -160,9 +164,11 @@ contract ShrinkPackVault {
     /// @notice token => tokenId => holder who pushed the NFT directly into this vault and has not yet sealed or
     ///         withdrawn it. A staged NFT can only be sealed by, or returned to, that holder.
     mapping(address token => mapping(uint256 tokenId => address depositor)) public stagedERC721Owner;
-    /// @dev True only while _deposit is pulling an ERC-721 with its own safeTransferFrom, so the resulting
-    ///      onERC721Received callback is not mistaken for an external direct push.
-    bool private _expectingPull;
+    /// @dev Expected (token, id) while _deposit is pulling an ERC-721 with its own safeTransferFrom, so only
+    ///      that callback is treated as the vault's pull. Any other NFT arriving in the same window is staged
+    ///      or rejected under the normal direct-push rules.
+    address private _pullToken;
+    uint256 private _pullTokenId;
 
     // ------------------------------------------------------------ events / errors
 
@@ -179,9 +185,10 @@ contract ShrinkPackVault {
     event BlindPoolRevealed(uint256 indexed poolId, bytes32 seed, bool fallbackUsed);
     event FallbackArmed(uint256 indexed poolId, uint64 armBlock, uint64 fallbackEntropyBlock);
     event EntropyPinned(uint256 indexed poolId, bytes32 entropy);
-    event EntropyRolled(uint256 indexed poolId, uint64 newEntropyBlock);
     event BlindSlotBound(uint256 indexed poolId, uint256 indexed tokenId, uint256 packIndex, uint256 slot);
     event SurplusSlotRecovered(uint256 indexed poolId, uint256 indexed slot, address indexed creator);
+    event SurplusItemRecovered(uint256 indexed poolId, uint256 indexed slot, uint256 indexed index, address to);
+    event SurplusItemRecoverFailed(uint256 indexed poolId, uint256 indexed slot, uint256 indexed index);
     event ERC721Staged(address indexed depositor, address indexed token, uint256 indexed tokenId);
     event ERC721Unstaged(address indexed depositor, address indexed token, uint256 indexed tokenId);
 
@@ -226,6 +233,10 @@ contract ShrinkPackVault {
     error AlreadyStaged();
     error NotStagedOwner();
     error StagedAssetMissing();
+    error SalesStarted();
+    error EntropyExpired();
+    error InsufficientGas();
+    error BadRecipient();
 
     modifier nonReentrant() {
         if (_lock != 1) revert Reentrant();
@@ -313,16 +324,9 @@ contract ShrinkPackVault {
             uint256 poolId = packPool[tokenId];
             BlindPool storage p = pools[poolId];
             if (!p.closed) return required ? 0 : 10_000;
-            uint256 n = p.slotCount;
-            bool allEligible = n > 0;
-            bool allBoost = n > 0;
-            for (uint256 i; i < n; ++i) {
-                (bool e, bool b) = _profileOfItems(_poolSlots[poolId][i], sv);
-                if (!e) allEligible = false;
-                if (!b) allBoost = false;
-            }
-            if (allEligible) return allBoost ? 12_500 : 10_000;
-            return required ? 0 : 10_000;
+            PoolExt storage x = poolExt[poolId];
+            if (x.profileCached) return x.poolProfileBps;
+            return _poolProfileBps(poolId, required, sv);
         }
         (bool el, bool bo) = _profileOfItems(_contents[tokenId], sv);
         if (el) return bo ? 12_500 : 10_000;
@@ -335,11 +339,40 @@ contract ShrinkPackVault {
         for (uint256 i; i < items.length; ++i) {
             if (items[i].kind == AssetKind.ERC20) continue; // liquid ERC-404 $QUOTRON is not a Hardwired terminal
             address t = items[i].token;
-            if (sv.eligibleCollection(t)) eligible = true;
-            if (t == HARDWIRED_QUOTRONS) hasQ = true;
+            if (t == HARDWIRED_QUOTRONS) {
+                // Live collection reports hardwired terminals via hardwiredOwnerOf; address alone is not enough.
+                if (_isHardwiredQuotron(items[i].id)) {
+                    hasQ = true;
+                    if (sv.eligibleCollection(t)) eligible = true;
+                }
+            } else if (sv.eligibleCollection(t)) {
+                eligible = true;
+            }
             if (t == TEMPLARS_OF_THE_STORM || t == PRTSCN) hasPartner = true;
         }
         boost = eligible && hasQ && hasPartner;
+    }
+
+    function _isHardwiredQuotron(uint256 id) internal view returns (bool) {
+        (bool ok, bytes memory ret) =
+            HARDWIRED_QUOTRONS.staticcall(abi.encodeWithSelector(0x3ce89687, id)); // hardwiredOwnerOf(uint256)
+        if (!ok || ret.length < 32) return false;
+        address hw = abi.decode(ret, (address));
+        // While sealed the vault is the owner; a non-hardwired terminal reports address(0).
+        return hw != address(0);
+    }
+
+    function _poolProfileBps(uint256 poolId, bool required, IShrinkStreak sv) internal view returns (uint256) {
+        uint256 n = pools[poolId].slotCount;
+        bool allEligible = n > 0;
+        bool allBoost = n > 0;
+        for (uint256 i; i < n; ++i) {
+            (bool e, bool b) = _profileOfItems(_poolSlots[poolId][i], sv);
+            if (!e) allEligible = false;
+            if (!b) allBoost = false;
+        }
+        if (allEligible) return allBoost ? 12_500 : 10_000;
+        return required ? 0 : 10_000;
     }
 
     // ------------------------------------------------------------ sealing
@@ -425,11 +458,14 @@ contract ShrinkPackVault {
         emit PackSealed(tokenId, msg.sender, p.tier, uint8(PackMode.TrueBlind), burned, p.commitment);
     }
 
-    /// @notice Curator deposits one slot of contents. Slots may be added until the pool is closed.
+    /// @notice Curator deposits one slot of contents. Slots must be stocked before any pack is sold and before
+    ///         the sales deadline, so buyers see a fixed prize set.
     function addBlindSlot(uint256 poolId, Item[] calldata items) external nonReentrant returns (uint256 slot) {
         BlindPool storage p = _pool(poolId);
         if (msg.sender != p.creator) revert NotPoolCreator();
         if (p.closed) revert PoolClosed();
+        if (p.packCount > 0) revert SalesStarted();
+        if (block.timestamp > p.revealDeadline) revert RevealExpired();
         if (p.slotCount >= MAX_POOL_SLOTS) revert PoolFull();
         slot = p.slotCount;
         // effects before interactions (fix #15)
@@ -455,6 +491,10 @@ contract ShrinkPackVault {
         x.closedBlock = uint64(block.number);
         x.entropyBlock = uint64(block.number + ENTROPY_DELAY);
         x.revealDeadline2 = uint64(block.timestamp) + REVEAL_GRACE;
+        // Compute the pool-wide streak profile once (O(slots * items)), not once per pack.
+        IShrinkStreak sv = IShrinkStreak(streakVault);
+        x.poolProfileBps = uint16(_poolProfileBps(poolId, sv.requireEligibleAsset(), sv));
+        x.profileCached = true;
         emit BlindPoolClosed(poolId, p.packCount, x.entropyBlock, x.revealDeadline2);
         IShrinkStreak(streakVault).onBlindPoolClosed(_poolPacks[poolId]);
     }
@@ -475,8 +515,8 @@ contract ShrinkPackVault {
     }
 
     /// @notice Curator reveals the committed secret after closing and after the entropy block.
-    /// @dev Fix #6: seed = keccak256(secret, poolId, hash(entropyBlock)) with entropyBlock fixed at close, so the
-    ///      curator cannot choose the seed by picking the reveal block and cannot reveal in the close block.
+    /// @dev seed = keccak256(secret, poolId, hash(entropyBlock)) with entropyBlock fixed at close. If that hash
+    ///      expires unpinned, the curator loses the reveal right (no re-roll); anyone may then use the fallback.
     function revealBlindPool(uint256 poolId, bytes32 secret) external nonReentrant {
         BlindPool storage p = _pool(poolId);
         PoolExt storage x = poolExt[poolId];
@@ -487,7 +527,7 @@ contract ShrinkPackVault {
         if (block.timestamp > x.revealDeadline2) revert RevealExpired();
         if (keccak256(abi.encode(secret, p.creator)) != p.commitment) revert BadSecret();
         (bytes32 ent, bool ready) = _closeEntropy(poolId);
-        if (!ready) return;
+        if (!ready) revert EntropyExpired();
         p.seed = keccak256(abi.encode(secret, poolId, ent));
         p.revealed = true;
         emit BlindPoolRevealed(poolId, p.seed, false);
@@ -497,9 +537,9 @@ contract ShrinkPackVault {
     /// @dev Fix #3: two steps. (1) Arm: allowed after revealDeadline2; arming fixes a FUTURE block
     ///      fallbackEntropyBlock = block.number + FALLBACK_DELAY - 1 and ends the curator's reveal right.
     ///      (2) Finalize: once FALLBACK_DELAY blocks have passed (block.number > fallbackEntropyBlock),
-    ///      seed = keccak256(hash(fallbackEntropyBlock), poolId, commitment), or the pinned close entropy if
-    ///      available. Neither value is selectable at call time, so finalize + rip cannot be retried atomically
-    ///      for a better slot.
+    ///      seed = keccak256(hash(fallbackEntropyBlock), poolId, commitment, fallbackMix). The fallback never
+    ///      reuses the close entropy, so the curator cannot compare two known seeds. If the armed hash expires,
+    ///      that window is mixed into fallbackMix and a new future block is armed.
     function finalizeBlindPoolFallback(uint256 poolId) external nonReentrant {
         BlindPool storage p = _pool(poolId);
         PoolExt storage x = poolExt[poolId];
@@ -517,28 +557,19 @@ contract ShrinkPackVault {
         if (block.number < uint256(x.fallbackArmBlock) + FALLBACK_DELAY) revert RevealNotExpired();
         if (block.number <= x.fallbackEntropyBlock) revert EntropyNotReady();
 
-        bytes32 ent;
-        if (x.entropyPinned) {
-            ent = x.pinnedEntropy;
-        } else {
-            ent = _blockHash(x.entropyBlock);
-            if (ent != bytes32(0)) {
-                x.pinnedEntropy = ent;
-                x.entropyPinned = true;
-                emit EntropyPinned(poolId, ent);
-            } else {
-                // close entropy expired unpinned: use the block fixed when the fallback was armed
-                ent = _blockHash(x.fallbackEntropyBlock);
-                if (ent == bytes32(0)) {
-                    // armed entropy expired too (nobody finalized in time): roll to a new future block
-                    x.fallbackArmBlock = uint64(block.number);
-                    x.fallbackEntropyBlock = uint64(block.number + FALLBACK_DELAY - 1);
-                    emit FallbackArmed(poolId, x.fallbackArmBlock, x.fallbackEntropyBlock);
-                    return;
-                }
-            }
+        // Fallback seed is taken only from the block fixed at arm time, never from the close entropy the
+        // curator could already evaluate. Reveal-or-abstain is therefore not a choice between two known seeds.
+        bytes32 ent = _blockHash(x.fallbackEntropyBlock);
+        if (ent == bytes32(0)) {
+            // Armed entropy expired (nobody finalized in the history window): mix this draw into the chain
+            // and arm a new future block so skipping a window does not discard it.
+            x.fallbackMix = keccak256(abi.encode(x.fallbackMix, x.fallbackEntropyBlock));
+            x.fallbackArmBlock = uint64(block.number);
+            x.fallbackEntropyBlock = uint64(block.number + FALLBACK_DELAY - 1);
+            emit FallbackArmed(poolId, x.fallbackArmBlock, x.fallbackEntropyBlock);
+            return;
         }
-        p.seed = keccak256(abi.encode(ent, poolId, p.commitment));
+        p.seed = keccak256(abi.encode(ent, poolId, p.commitment, x.fallbackMix));
         p.revealed = true;
         emit BlindPoolRevealed(poolId, p.seed, true);
     }
@@ -554,9 +585,7 @@ contract ShrinkPackVault {
             emit EntropyPinned(poolId, ent);
             return (ent, true);
         }
-        // Expired unpinned: never fall back to a predictable public seed; arm a fresh future block instead.
-        x.entropyBlock = uint64(block.number + ENTROPY_DELAY);
-        emit EntropyRolled(poolId, x.entropyBlock);
+        // Expired unpinned: the curator does not get a second draw. Reveal right ends; fallback takes over.
         return (bytes32(0), false);
     }
 
@@ -597,12 +626,56 @@ contract ShrinkPackVault {
 
     function _recoverSlot(uint256 poolId, uint256 s, address to) internal {
         if (surplusSlotRecovered[poolId][s]) revert AlreadyRecovered();
-        surplusSlotRecovered[poolId][s] = true;
         Item[] storage items = _poolSlots[poolId][s];
+        bool allDone = true;
         for (uint256 i; i < items.length; ++i) {
-            _release(items[i], to);
+            if (surplusItemRecovered[poolId][s][i]) continue;
+            if (_tryRelease(items[i], to)) {
+                surplusItemRecovered[poolId][s][i] = true;
+                emit SurplusItemRecovered(poolId, s, i, to);
+            } else {
+                allDone = false;
+                emit SurplusItemRecoverFailed(poolId, s, i);
+            }
         }
-        emit SurplusSlotRecovered(poolId, s, to);
+        if (allDone) {
+            surplusSlotRecovered[poolId][s] = true;
+            emit SurplusSlotRecovered(poolId, s, to);
+        }
+    }
+
+    /// @notice Uncapped recovery of one surplus-slot item. Creator only. Reverts if the transfer fails.
+    function recoverSurplusItemFullGas(uint256 poolId, uint256 position, uint256 index) external nonReentrant {
+        BlindPool storage p = _pool(poolId);
+        if (msg.sender != p.creator) revert NotPoolCreator();
+        uint256 slot;
+        if (p.packCount == 0) {
+            if (block.timestamp <= p.revealDeadline) revert SalesNotEnded();
+            if (position >= p.slotCount) revert BadIndex();
+            slot = position;
+        } else {
+            if (!p.revealed) revert NotRevealed();
+            if (position < p.packCount || position >= p.slotCount) revert NotSurplusSlot();
+            slot = _fySlot(poolId, p, position);
+        }
+        if (surplusSlotRecovered[poolId][slot]) revert AlreadyRecovered();
+        Item[] storage items = _poolSlots[poolId][slot];
+        if (index >= items.length) revert BadIndex();
+        if (surplusItemRecovered[poolId][slot][index]) return;
+        _release(items[index], p.creator);
+        surplusItemRecovered[poolId][slot][index] = true;
+        emit SurplusItemRecovered(poolId, slot, index, p.creator);
+        bool allDone = true;
+        for (uint256 i; i < items.length; ++i) {
+            if (!surplusItemRecovered[poolId][slot][i]) {
+                allDone = false;
+                break;
+            }
+        }
+        if (allDone) {
+            surplusSlotRecovered[poolId][slot] = true;
+            emit SurplusSlotRecovered(poolId, slot, p.creator);
+        }
     }
 
     // ------------------------------------------------------------ direct-push ERC-721 staging
@@ -653,7 +726,7 @@ contract ShrinkPackVault {
     }
 
     /// @notice Retry delivering pending items of a ripped pack. Only the address that ripped it (the ripper),
-    ///         even if the souvenir NFT was sold afterwards. Delivers to the ripper.
+    ///         even if the souvenir NFT was sold afterwards. Delivers to the ripper. Uses the 400k gas cap.
     function releaseItems(uint256 tokenId, uint256[] calldata indexes) external nonReentrant {
         if (!seals[tokenId].isRipped) revert NotRipped();
         if (ripper[tokenId] != msg.sender) revert NotRipper();
@@ -670,6 +743,23 @@ contract ShrinkPackVault {
                 emit ItemReleaseFailed(tokenId, i);
             }
         }
+    }
+
+    /// @notice Uncapped retry of one pending item. Ripper only. Forwards all remaining gas and reverts on failure.
+    ///         `to` may be the ripper or another address the ripper chooses (e.g. if the ripper cannot receive).
+    function releaseItemFullGas(uint256 tokenId, uint256 index, address to) external nonReentrant {
+        if (!seals[tokenId].isRipped) revert NotRipped();
+        if (ripper[tokenId] != msg.sender) revert NotRipper();
+        if (to == address(0) || to == address(this) || to == address(nft)) revert BadRecipient();
+        address sv = streakVault;
+        if (sv != address(0) && to == sv) revert BadRecipient();
+        Item[] storage items = _contents[tokenId];
+        if (index >= items.length) revert BadIndex();
+        if (itemReleased[tokenId][index]) return;
+        _release(items[index], to);
+        itemReleased[tokenId][index] = true;
+        pendingItemCount[tokenId] -= 1;
+        emit ItemReleased(tokenId, index, to);
     }
 
     function _startRip(uint256 tokenId) internal {
@@ -776,9 +866,11 @@ contract ShrinkPackVault {
                     }
                     emit ERC721Unstaged(msg.sender, it.token, it.id);
                 } else {
-                    _expectingPull = true;
+                    _pullToken = it.token;
+                    _pullTokenId = it.id;
                     _call(it.token, abi.encodeWithSelector(0x42842e0e, msg.sender, address(this), it.id)); // safeTransferFrom
-                    _expectingPull = false;
+                    _pullToken = address(0);
+                    _pullTokenId = 0;
                     // fix #13: verify the NFT actually arrived
                     (bool ok, bytes memory ret) = it.token.staticcall(abi.encodeWithSelector(0x6352211e, it.id));
                     if (!ok || ret.length < 32 || abi.decode(ret, (address)) != address(this)) revert BadItem();
@@ -802,6 +894,12 @@ contract ShrinkPackVault {
                 _safeTransferFrom(it.token, msg.sender, address(this), it.amount);
                 received = _balance(it.token, address(this)) - before;
                 if (received == 0 || received > it.amount) revert BadItem();
+                // Non-ERC-165 ERC-721 passed as ERC-20: transferFrom moves token id == amount.
+                (bool okOwner, bytes memory retOwner) =
+                    it.token.staticcall(abi.encodeWithSelector(0x6352211e, it.amount));
+                if (okOwner && retOwner.length >= 32 && abi.decode(retOwner, (address)) == address(this)) {
+                    revert BadItem();
+                }
             }
             dst.push(Item({kind: it.kind, token: it.token, id: it.id, amount: received}));
             emit ItemWrapped(tokenId, uint8(it.kind), it.token, it.id, received);
@@ -830,7 +928,11 @@ contract ShrinkPackVault {
     }
 
     /// @dev Gas-limited release attempt that never bubbles a revert. Returns false if the item was not delivered.
+    ///      Reverts InsufficientGas if the caller did not supply enough gas to forward the full 400k allowance
+    ///      (63/64 rule), so a starved transfer is never recorded as a token refusal.
     function _tryRelease(Item storage it, address to) internal returns (bool) {
+        uint256 minGas = (RELEASE_GAS_LIMIT * 64) / 63 + 50_000;
+        if (gasleft() < minGas) revert InsufficientGas();
         bytes memory data;
         if (it.kind == AssetKind.ERC20) {
             data = abi.encodeWithSelector(0xa9059cbb, to, it.amount);
@@ -853,7 +955,12 @@ contract ShrinkPackVault {
                 word := mload(0)
             }
         }
-        if (!ok) return false;
+        if (!ok) {
+            // If the sub-call burned the forwarded stipend, remaining gas is ~1/64 of what we had; treat as
+            // starvation rather than a token refusal when the caller clearly undershot.
+            if (gasleft() < RELEASE_GAS_LIMIT / 63) revert InsufficientGas();
+            return false;
+        }
         if (it.kind == AssetKind.ERC20) return retSize == 0 || (retSize >= 32 && word == 1);
         return true;
     }
@@ -896,7 +1003,7 @@ contract ShrinkPackVault {
     ///      staged and cannot be recovered, so holders must use safeTransferFrom.
     function onERC721Received(address operator, address from, uint256 tokenId, bytes calldata) external returns (bytes4) {
         if (msg.sender == address(nft)) revert BadItem();
-        if (_expectingPull) return 0x150b7a02;
+        if (_pullToken != address(0) && msg.sender == _pullToken && tokenId == _pullTokenId) return 0x150b7a02;
         if (from == address(0) || operator != from) revert DirectPushOnly();
         if (stagedERC721Owner[msg.sender][tokenId] != address(0)) revert AlreadyStaged();
         stagedERC721Owner[msg.sender][tokenId] = from;
