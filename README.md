@@ -47,7 +47,7 @@ forge install foundry-rs/forge-std
 forge test
 ```
 
-Current result: **71 passed, 0 failed**.
+Current result: **90 passed, 0 failed**.
 
 Ink fork tests use `https://rpc-gel.inkonchain.com` (also named `ink` in `foundry.toml`):
 
@@ -56,3 +56,20 @@ forge test --match-path test/ShrinkInkFork.t.sol --fork-url ink
 ```
 
 Nothing in this repository has been deployed or broadcast.
+
+## Direct-push ERC-721 staging (ERC721-C / Transfer-Validator collections)
+
+Some Ink collections, notably **Hardwired QUOTRONS** (`0x69b56842c64bBEAa58A7B7659761059E34147Be1`), enforce Limit Break's Transfer Validator (`0xA000027A9B2802E1ddf7000061001e5c005A0000`) at security level 3. At that level the validator refuses transfers made by an operator the collection owner has not allowlisted, so the usual approve + `sealPack` pull reverts with `StrictAuthorizedTransferSecurityRegistry__UnauthorizedTransfer()`. Holders can seal these NFTs without any allowlisting by pushing them in directly:
+
+1. The holder calls `safeTransferFrom(holder, vault, tokenId)` on the NFT contract. Because the holder is both caller and sender, the validator allows it. `ShrinkPackVault.onERC721Received` records the NFT in `stagedERC721Owner[token][tokenId] = holder` and emits `ERC721Staged`.
+2. The holder calls `sealPack` (or, as a blind-pool curator, `addBlindSlot`) listing that NFT. The vault sees its own staging record for `msg.sender`, clears it, checks that it still owns the NFT, and wraps it without a `transferFrom`.
+3. To back out, the holder calls `withdrawStagedERC721(token, tokenId)`. Only the recorded depositor can do this, and the NFT goes back to them.
+
+Safety rules:
+- Only direct holder pushes are staged. Pushes by a third-party operator (`operator != from`) and mints straight to the vault (`from == address(0)`) revert with `DirectPushOnly()`.
+- Only the depositor can seal or withdraw a staged NFT. Another account listing it falls back to the normal pull, which fails because the vault already holds it.
+- The vault's own pulls are never staged (guarded by an internal `_expectingPull` flag), and neither are ShrinkSealNFT packs.
+- Holders must use `safeTransferFrom`. A plain `transferFrom` into the vault skips the receiver hook, so the NFT is not staged and cannot be recovered.
+- A staged NFT sits in the vault until its depositor seals or withdraws it. Nothing else can move it, and the vault stays adminless with no sweep.
+
+Live Ink fork tests in `test/ShrinkInkFork.t.sol` use real Hardwired QUOTRON #1. They show that approve + `sealPack` reverts at the validator, and that direct push, `sealPack`, `ripSeal`, and `withdrawStagedERC721` all succeed.

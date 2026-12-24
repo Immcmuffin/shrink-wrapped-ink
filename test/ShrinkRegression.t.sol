@@ -996,6 +996,249 @@ contract ShrinkRegressionTest is Test {
         assertEq(address(pot).balance, 2 ether);
         assertEq(address(router).balance, 0);
     }
+
+    // ============================================================ Direct-push ERC-721 staging (ERC721-C)
+
+    MockERC721C c721;
+
+    event ERC721Staged(address indexed depositor, address indexed token, uint256 indexed tokenId);
+    event ERC721Unstaged(address indexed depositor, address indexed token, uint256 indexed tokenId);
+
+    function _setupC() internal {
+        c721 = new MockERC721C();
+    }
+
+    function _push(address who, MockERC721C t, uint256 id) internal {
+        vm.prank(who);
+        t.safeTransferFrom(who, address(vault), id);
+    }
+
+    function _items721(address t, uint256 id) internal pure returns (ShrinkPackVault.Item[] memory a) {
+        a = new ShrinkPackVault.Item[](1);
+        a[0] = ShrinkPackVault.Item(ShrinkPackVault.AssetKind.ERC721, t, id, 1);
+    }
+
+    function test_Push_StageSealRip_SingleItem() public {
+        _setupC();
+        c721.mint(alice, 7);
+        vm.expectEmit(true, true, true, true, address(vault));
+        emit ERC721Staged(alice, address(c721), 7);
+        _push(alice, c721, 7);
+        assertEq(c721.ownerOf(7), address(vault));
+        assertEq(vault.stagedERC721Owner(address(c721), 7), alice);
+
+        uint256 id = _seal(alice, _items721(address(c721), 7));
+        assertEq(vault.stagedERC721Owner(address(c721), 7), address(0), "staging consumed");
+        assertEq(nft.ownerOf(id), alice);
+        assertEq(c721.ownerOf(7), address(vault));
+
+        vm.prank(alice);
+        vault.ripSeal(id);
+        assertEq(c721.ownerOf(7), alice, "rip returns pushed NFT");
+    }
+
+    function test_Push_MixedStagedAndPulledItems() public {
+        _setupC();
+        c721.mint(alice, 1);
+        _push(alice, c721, 1);
+        n721.mint(alice, 50); // plain ERC-721, pulled normally
+        n1155.mint(alice, 3, 5);
+
+        ShrinkPackVault.Item[] memory items = new ShrinkPackVault.Item[](4);
+        items[0] = ShrinkPackVault.Item(ShrinkPackVault.AssetKind.ERC721, address(n721), 50, 1);
+        items[1] = ShrinkPackVault.Item(ShrinkPackVault.AssetKind.ERC721, address(c721), 1, 1);
+        items[2] = ShrinkPackVault.Item(ShrinkPackVault.AssetKind.ERC1155, address(n1155), 3, 5);
+        items[3] = _erc20(address(tok), 100e18);
+        uint256 id = _seal(alice, items);
+
+        assertEq(vault.stagedERC721Owner(address(c721), 1), address(0));
+        assertEq(n721.ownerOf(50), address(vault));
+        assertEq(c721.ownerOf(1), address(vault));
+        assertEq(n1155.balanceOf(address(vault), 3), 5);
+
+        vm.prank(alice);
+        vault.ripSealPartial(id);
+        assertEq(vault.pendingItemCount(id), 0);
+        assertEq(n721.ownerOf(50), alice);
+        assertEq(c721.ownerOf(1), alice);
+        assertEq(n1155.balanceOf(alice, 3), 5);
+        assertEq(tok.balanceOf(alice), 1_000_000e18);
+    }
+
+    function test_Push_NormalPullStillWorksAndIsNotStaged() public {
+        n721.mint(alice, 9);
+        uint256 id = _seal(alice, _items721(address(n721), 9));
+        assertEq(vault.stagedERC721Owner(address(n721), 9), address(0), "vault pull never stages");
+        assertEq(n721.ownerOf(9), address(vault));
+        vm.prank(alice);
+        vault.ripSeal(id);
+        assertEq(n721.ownerOf(9), alice);
+    }
+
+    function test_Push_WithdrawEscapeHatch() public {
+        _setupC();
+        c721.mint(alice, 4);
+        _push(alice, c721, 4);
+
+        vm.prank(bob);
+        vm.expectRevert(ShrinkPackVault.NotStagedOwner.selector);
+        vault.withdrawStagedERC721(address(c721), 4);
+
+        vm.expectEmit(true, true, true, true, address(vault));
+        emit ERC721Unstaged(alice, address(c721), 4);
+        vm.prank(alice);
+        vault.withdrawStagedERC721(address(c721), 4);
+        assertEq(c721.ownerOf(4), alice);
+        assertEq(vault.stagedERC721Owner(address(c721), 4), address(0));
+
+        vm.prank(alice);
+        vm.expectRevert(ShrinkPackVault.NotStagedOwner.selector);
+        vault.withdrawStagedERC721(address(c721), 4);
+
+        // cannot withdraw after it has been sealed
+        _push(alice, c721, 4);
+        _seal(alice, _items721(address(c721), 4));
+        vm.prank(alice);
+        vm.expectRevert(ShrinkPackVault.NotStagedOwner.selector);
+        vault.withdrawStagedERC721(address(c721), 4);
+        assertEq(c721.ownerOf(4), address(vault));
+    }
+
+    function test_Push_AddBlindSlotWithStagedItem() public {
+        _setupC();
+        uint256 poolId = _pool(bytes32("s"), 2 days);
+        c721.mint(carol, 11);
+        _push(carol, c721, 11);
+        vm.prank(carol);
+        uint256 slot = vault.addBlindSlot(poolId, _items721(address(c721), 11));
+        assertEq(slot, 0);
+        assertEq(vault.stagedERC721Owner(address(c721), 11), address(0));
+        ShrinkPackVault.Item[] memory s = vault.poolSlot(poolId, 0);
+        assertEq(s[0].token, address(c721));
+        assertEq(s[0].id, 11);
+
+        uint256 pack = _buy(poolId, alice);
+        _close(poolId);
+        _reveal(poolId, bytes32("s"));
+        vm.prank(alice);
+        vault.ripSeal(pack);
+        assertEq(c721.ownerOf(11), alice, "blind buyer receives pushed QUOTRON-style NFT");
+    }
+
+    function test_Push_BlindSlotCreatorMismatchCannotUseOthersStaged() public {
+        _setupC();
+        uint256 poolId = _pool(bytes32("s"), 2 days);
+        c721.mint(alice, 12);
+        _push(alice, c721, 12);
+        // carol (creator) tries to stock a slot with alice's staged NFT: falls to pull path and fails
+        vm.prank(carol);
+        vm.expectRevert();
+        vault.addBlindSlot(poolId, _items721(address(c721), 12));
+        assertEq(vault.stagedERC721Owner(address(c721), 12), alice);
+    }
+
+    function test_Push_ThirdPartyOperatorRejected() public {
+        // Plain ERC-721 that lets an approved operator move tokens: the vault itself must reject operator pushes.
+        n721.mint(alice, 2);
+        vm.prank(alice);
+        n721.setApprovalForAll(bob, true);
+        vm.prank(bob);
+        vm.expectRevert(bytes("receiver")); // MockERC721 bubbles the vault's DirectPushOnly revert
+        n721.safeTransferFrom(alice, address(vault), 2);
+        // Direct call as the token: operator != from -> DirectPushOnly
+        vm.prank(address(n721));
+        vm.expectRevert(ShrinkPackVault.DirectPushOnly.selector);
+        vault.onERC721Received(bob, alice, 2, "");
+        assertEq(n721.ownerOf(2), alice);
+        assertEq(vault.stagedERC721Owner(address(n721), 2), address(0));
+
+        // ERC721-C level-3 mock: an approved third-party operator is refused by the token's validator.
+        _setupC();
+        c721.mint(alice, 2);
+        vm.prank(alice);
+        c721.setApprovalForAll(bob, true);
+        vm.prank(bob);
+        vm.expectRevert(bytes("operator blocked"));
+        c721.safeTransferFrom(alice, address(vault), 2);
+        assertEq(c721.ownerOf(2), alice);
+    }
+
+    function test_Push_MintToVaultRejected() public {
+        _setupC();
+        vm.expectRevert(bytes("receiver")); // safeMint bubbles the receiver revert (DirectPushOnly)
+        c721.safeMint(address(vault), 77);
+        assertEq(c721.ownerOf(77), address(0));
+        assertEq(vault.stagedERC721Owner(address(c721), 77), address(0));
+
+        // Direct call from a token contract claiming from == 0 is rejected with DirectPushOnly.
+        vm.prank(address(c721));
+        vm.expectRevert(ShrinkPackVault.DirectPushOnly.selector);
+        vault.onERC721Received(address(c721), address(0), 77, "");
+    }
+
+    function test_Push_SealNFTCannotBeStaged() public {
+        uint256 id = _std(alice);
+        vm.prank(alice);
+        vm.expectRevert(); // ShrinkSealNFT refuses protocol recipients (ProtocolRecipient)
+        nft.safeTransferFrom(alice, address(vault), id);
+        assertEq(nft.ownerOf(id), alice);
+    }
+
+    function test_Push_DuplicateStagedItemInSameSealRejected() public {
+        _setupC();
+        c721.mint(alice, 5);
+        _push(alice, c721, 5);
+        ShrinkPackVault.Item[] memory items = new ShrinkPackVault.Item[](2);
+        items[0] = ShrinkPackVault.Item(ShrinkPackVault.AssetKind.ERC721, address(c721), 5, 1);
+        items[1] = items[0];
+        vm.prank(alice);
+        vm.expectRevert();
+        vault.sealPack(ShrinkPackVault.SealTier.Standard, ShrinkPackVault.PackMode.OpenContents, items, 0);
+        assertEq(vault.stagedERC721Owner(address(c721), 5), alice, "revert keeps staging");
+    }
+
+    function test_Push_OtherUserCannotConsumeStagedNFT() public {
+        _setupC();
+        c721.mint(alice, 6);
+        _push(alice, c721, 6);
+        vm.prank(alice);
+        c721.setApprovalForAll(address(vault), true);
+        vm.prank(bob);
+        vm.expectRevert();
+        vault.sealPack(ShrinkPackVault.SealTier.Standard, ShrinkPackVault.PackMode.OpenContents, _items721(address(c721), 6), 0);
+        assertEq(vault.stagedERC721Owner(address(c721), 6), alice);
+        assertEq(c721.ownerOf(6), address(vault));
+        // rightful depositor can still seal
+        uint256 id = _seal(alice, _items721(address(c721), 6));
+        vm.prank(alice);
+        vault.ripSeal(id);
+        assertEq(c721.ownerOf(6), alice);
+    }
+
+    function test_Push_WithdrawReentrancyBlocked() public {
+        _setupC();
+        StagedReenterer attacker = new StagedReenterer(ShrinkPackVaultLike(address(vault)), c721);
+        c721.mint(address(attacker), 8);
+        attacker.push(8);
+        assertEq(vault.stagedERC721Owner(address(c721), 8), address(attacker));
+        attacker.withdraw(8);
+        assertTrue(attacker.reentryBlocked(), "reentrant withdraw reverted");
+        assertEq(c721.ownerOf(8), address(attacker));
+        assertEq(vault.stagedERC721Owner(address(c721), 8), address(0));
+    }
+
+    function test_Push_PullCannotBeHijackedByStagedRecordOfCallback() public {
+        // A vault pull (approve + sealPack) of an ERC721-C token reverts at the validator, staging nothing.
+        _setupC();
+        c721.mint(alice, 21);
+        vm.prank(alice);
+        c721.setApprovalForAll(address(vault), true);
+        vm.prank(alice);
+        vm.expectRevert(bytes("operator blocked"));
+        vault.sealPack(ShrinkPackVault.SealTier.Standard, ShrinkPackVault.PackMode.OpenContents, _items721(address(c721), 21), 0);
+        assertEq(vault.stagedERC721Owner(address(c721), 21), address(0));
+        assertEq(c721.ownerOf(21), alice);
+    }
 }
 
 contract MockPot {
@@ -1008,4 +1251,85 @@ contract TogglePot {
     receive() external payable {
         require(!reject, "paused");
     }
+}
+
+/// @dev ERC721-C style mock: Transfer Validator security level 3 (operator allowlist). Any transfer where
+///      msg.sender != from is refused, exactly like Hardwired QUOTRONS refusing an un-allowlisted operator.
+contract MockERC721C {
+    mapping(uint256 => address) public ownerOf;
+    mapping(address => mapping(address => bool)) public isApprovedForAll;
+
+    function mint(address to, uint256 id) external {
+        ownerOf[id] = to;
+    }
+
+    function safeMint(address to, uint256 id) external {
+        ownerOf[id] = to;
+        _check(to, msg.sender, address(0), id);
+    }
+
+    function setApprovalForAll(address op, bool ok) external {
+        isApprovedForAll[msg.sender][op] = ok;
+    }
+
+    function transferFrom(address from, address to, uint256 id) public {
+        require(ownerOf[id] == from, "owner");
+        require(msg.sender == from, "operator blocked");
+        ownerOf[id] = to;
+    }
+
+    function safeTransferFrom(address from, address to, uint256 id) external {
+        transferFrom(from, to, id);
+        _check(to, msg.sender, from, id);
+    }
+
+    function _check(address to, address operator, address from, uint256 id) internal {
+        if (to.code.length > 0) {
+            (bool ok, bytes memory ret) = to.call(abi.encodeWithSelector(0x150b7a02, operator, from, id, bytes("")));
+            require(ok && ret.length >= 32 && abi.decode(ret, (bytes4)) == 0x150b7a02, "receiver");
+        }
+    }
+}
+
+interface IStagedVault {
+    function withdrawStagedERC721(address token, uint256 tokenId) external;
+}
+
+/// @dev Contract holder that re-enters withdrawStagedERC721 from its onERC721Received callback.
+contract StagedReenterer {
+    ShrinkPackVaultLike public vault;
+    MockERC721C public token;
+    bool public armed;
+    bool public reentryBlocked;
+
+    constructor(ShrinkPackVaultLike v, MockERC721C t) {
+        vault = v;
+        token = t;
+    }
+
+    function push(uint256 id) external {
+        token.safeTransferFrom(address(this), address(vault), id);
+    }
+
+    function withdraw(uint256 id) external {
+        armed = true;
+        vault.withdrawStagedERC721(address(token), id);
+        armed = false;
+    }
+
+    function onERC721Received(address, address, uint256 id, bytes calldata) external returns (bytes4) {
+        if (armed) {
+            armed = false;
+            try vault.withdrawStagedERC721(address(token), id) {
+                reentryBlocked = false;
+            } catch {
+                reentryBlocked = true;
+            }
+        }
+        return 0x150b7a02;
+    }
+}
+
+interface ShrinkPackVaultLike {
+    function withdrawStagedERC721(address token, uint256 tokenId) external;
 }
